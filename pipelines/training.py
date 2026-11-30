@@ -18,6 +18,9 @@ from .report import reported_step
 
 RANDOM_STATE = 7
 MODEL_NAME = "churn-classifier"
+# Training rows saved with the model as its input example. The features come
+# from make_classification, so they are synthetic and hold no personal data.
+INPUT_EXAMPLE_ROWS = 3
 
 
 @task
@@ -62,21 +65,35 @@ def evaluate(model: Any, data: dict[str, Any]) -> dict[str, float]:
     }
 
 
-def log_to_mlflow(model: Any, metrics: dict[str, float]) -> tuple[str, str]:
+def log_to_mlflow(
+    model: Any, metrics: dict[str, float], data: dict[str, Any]
+) -> tuple[str, str]:
     """Log the trained model and metrics to MLflow; returns (artifact URI,
     registered version). MLflow assigns the next model version, which keeps
     every run's registration unique. Empty strings when MLflow is not
-    configured."""
+    configured.
+
+    The model is logged with a signature inferred from the training features
+    and the model's predictions on them, and with the first
+    INPUT_EXAMPLE_ROWS training rows as its input example, so the console's
+    Test dialog can offer this model's own sample request."""
     if not os.environ.get("MLFLOW_TRACKING_URI"):
         return "", ""
     import mlflow
+    from mlflow.models import infer_signature
 
+    train_x = data["train_x"]
+    signature = infer_signature(train_x, model.predict(train_x))
     mlflow.set_experiment("training-pipeline")
     with mlflow.start_run():
         mlflow.log_params({"model": "LogisticRegression", "random_state": RANDOM_STATE})
         mlflow.log_metrics(metrics)
         info = mlflow.sklearn.log_model(
-            model, name="model", registered_model_name=MODEL_NAME
+            model,
+            name="model",
+            registered_model_name=MODEL_NAME,
+            signature=signature,
+            input_example=train_x[:INPUT_EXAMPLE_ROWS],
         )
         version = str(getattr(info, "registered_model_version", "") or "")
         return info.model_uri, version
@@ -126,6 +143,6 @@ def training_pipeline(
     with reported_step(run_id, "evaluate"):
         metrics = evaluate(model, data)
     with reported_step(run_id, "register-model"):
-        artifact_uri, version = log_to_mlflow(model, metrics)
+        artifact_uri, version = log_to_mlflow(model, metrics, data)
         register_with_control_plane(project_id, artifact_uri, metrics, version)
     return metrics

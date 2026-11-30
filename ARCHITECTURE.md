@@ -88,13 +88,18 @@ length cap also has a dangling fragment of a secret masked.
 
 The `training-pipeline` flow. Fixed random seeds make its metrics identical in
 every environment. MLflow logging and gateway registration run only when
-`MLFLOW_TRACKING_URI` and `KIONGA_URL` are set.
+`MLFLOW_TRACKING_URI` and `KIONGA_URL` are set. The model is logged with a signature
+inferred from the training features and predictions, and with the first
+`INPUT_EXAMPLE_ROWS` training rows (synthetic) as its input example, so the
+console's Test dialog offers the model's own sample request.
 
 ### `tests/`
 
 `test_pipeline_definition.py` drives the executor with a fake Docker client:
 layering and cycles, retries, cleanup, limits, the ready-set rules, output passing,
 reuse and log caps. `test_pipelines.py` covers the training tasks and reporting.
+`test_model_logging.py` logs the model to a SQLite MLflow in a temporary folder
+and checks its signature and input example.
 
 ## Invariants
 
