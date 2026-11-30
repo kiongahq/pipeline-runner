@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/kiongahq/pipeline-runner/compare/v0.2.0...v0.2.1) (2026-11-30)
+
+
+### Features
+
+* **training:** log the model with a signature and an input example ([#47](https://github.com/kiongahq/pipeline-runner/issues/47)) ([c7a6689](https://github.com/kiongahq/pipeline-runner/commit/c7a668984efb75efd8a8022a406d4c754ff2733a))
+
 ## [0.2.0](https://github.com/kiongahq/pipeline-runner/compare/v0.1.0...v0.2.0) (2026-11-10)
 
 
