@@ -262,6 +262,16 @@ def reported_step(run_id: str, step: str):
     report_step(run_id, step, "succeeded")
 
 
+def report_training_output(run_id: str, step: str, message: str) -> None:
+    """One bounded, redacted result for an in-process Prefect training task."""
+    if run_id:
+        _post_logs(run_id, [{
+            "ts": datetime.now(timezone.utc).isoformat(),
+            "node": step, "attempt": 1, "workload_kind": "prefect-task",
+            "message": runner_redactor().redact(message)[:512],
+        }])
+
+
 class LogShipper:
     """Batches node output to the control plane's log store.
 
