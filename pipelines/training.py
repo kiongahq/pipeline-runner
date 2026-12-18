@@ -14,7 +14,7 @@ from typing import Any
 
 from prefect import flow, task
 
-from .report import reported_step
+from .report import report_training_output, reported_step
 
 RANDOM_STATE = 7
 MODEL_NAME = "churn-classifier"
@@ -101,29 +101,30 @@ def log_to_mlflow(
 
 def register_with_control_plane(
     project_id: str, artifact_uri: str, metrics: dict[str, float], version: str = ""
-) -> None:
-    """Register the trained model version in the platform registry. The
-    version comes from MLflow when available, otherwise from the run id, so
-    repeated runs never collide."""
+) -> str:
+    """Return the gateway model ID only after registering a concrete artifact."""
     gateway = os.environ.get("KIONGA_URL")
     if not gateway or not project_id:
-        return
+        return ""
+    if not artifact_uri:
+        raise ValueError("Cannot register without an MLflow artifact URI")
     import time as _time
 
     import httpx
 
-    httpx.post(
+    response = httpx.post(
         f"{gateway.rstrip('/')}/api/v1/models",
         json={
             "project_id": project_id,
             "name": MODEL_NAME,
             "version": version or os.environ.get("KIONGA_MODEL_VERSION") or str(int(_time.time())),
-            "artifact_uri": artifact_uri or f"models:/{MODEL_NAME}/latest",
+            "artifact_uri": artifact_uri,
             "metrics": metrics,
         },
         headers={"X-Kionga-Actor": "pipeline-engine", **({"Authorization": f"Bearer {os.environ['KIONGA_TOKEN']}"} if os.environ.get("KIONGA_TOKEN") else {})},
         timeout=10,
     ).raise_for_status()
+    return response.json().get("id", "")
 
 
 @flow(name="training-pipeline")
@@ -137,12 +138,32 @@ def training_pipeline(
     # though the deterministic example flow does not consume them yet.
     _ = parameters
     with reported_step(run_id, "validate-data"):
+        if run_id:
+            for key in ("KIONGA_URL", "MLFLOW_TRACKING_URI"):
+                if not os.environ.get(key, "").strip():
+                    raise ValueError(f"Set {key} on the training runner before submitting a run")
+            if not project_id:
+                raise ValueError("A managed training run requires project_id")
         data = validate_data()
+        rows, features = data["train_x"].shape
+        report_training_output(run_id, "validate-data", f"Training rows={rows} features={features}")
     with reported_step(run_id, "train-model"):
         model = train_model(data)
+        report_training_output(run_id, "train-model", f"Fitted LogisticRegression rows={rows}")
     with reported_step(run_id, "evaluate"):
         metrics = evaluate(model, data)
+        report_training_output(
+            run_id, "evaluate", f"accuracy={metrics['accuracy']} auc={metrics['auc']}"
+        )
     with reported_step(run_id, "register-model"):
         artifact_uri, version = log_to_mlflow(model, metrics, data)
-        register_with_control_plane(project_id, artifact_uri, metrics, version)
+        if run_id and (not artifact_uri or not version):
+            raise ValueError("MLflow did not return a model URI and registered version")
+        model_id = register_with_control_plane(project_id, artifact_uri, metrics, version)
+        if run_id:
+            if not model_id:
+                raise ValueError("The gateway did not return a registered model ID")
+            report_training_output(
+                run_id, "register-model", f"Registered {MODEL_NAME} version={version} model_id={model_id}"
+            )
     return metrics

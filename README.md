@@ -63,6 +63,22 @@ deployments named `kionga` and executes their runs. Optional limits:
 | `KIONGA_PIPELINE_REPORT_OUTBOX` | `~/.kionga/report-outbox` | Directory for terminal step reports not yet delivered, replayed at startup and every minute; empty disables it. Mount a volume here to keep reports across container re-creation |
 | `KIONGA_PIPELINE_PASSTHROUGH_ENV` | none | Comma-separated runner variables forwarded to every step container, for example `AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY` |
 
+### Verify built-in training
+
+For a gateway-submitted `training-pipeline`, set `MLFLOW_TRACKING_URI` on the
+runner and give it access to the registry and artifact store, in addition to
+the Prefect and gateway settings above. A run with a run ID also needs a
+project ID. Missing settings fail validation. An offline call without a run
+ID can still compute metrics without registering a model.
+
+Filter the gateway logs by the new run ID and source `runner`. Look for
+training rows and feature count, the fitted estimator under `train-model`,
+accuracy and AUC under `evaluate`, and the version and gateway model ID under
+`register-model`. Match that ID and project in the registry before deploying.
+A missing artifact or registered version fails the managed run. The runner
+never substitutes a previous version. Log delivery is best effort, so
+missing lines alone cannot establish whether training failed.
+
 ### Step credentials
 
 Step containers run images named in pipeline definitions, so they do not inherit
