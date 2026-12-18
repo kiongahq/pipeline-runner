@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.1](https://github.com/kiongahq/pipeline-runner/compare/v0.2.0...v0.2.1) (2026-12-18)
+
+
+### Features
+
+* **training:** log the model with a signature and an input example ([#47](https://github.com/kiongahq/pipeline-runner/issues/47)) ([c7a6689](https://github.com/kiongahq/pipeline-runner/commit/c7a668984efb75efd8a8022a406d4c754ff2733a))
+
+
+### Fixes
+
+* **training:** align MLflow 3.18.0 with serving and workbench images ([400b9de](https://github.com/kiongahq/pipeline-runner/commit/400b9deda67e9e7652a111bc93fb96c9c12ff0ad))
+* **training:** report fitted model evidence and require a registered artifact for managed runs ([157217e](https://github.com/kiongahq/pipeline-runner/commit/157217e5b42535ff5c3aa42d2c4d61ad42993c3c))
+* **training:** tie managed training output to the registered version ([d5a275f](https://github.com/kiongahq/pipeline-runner/commit/d5a275fef1ff76d75423808691ff7398582bcfdb))
+
 ## [0.2.0](https://github.com/kiongahq/pipeline-runner/compare/v0.1.0...v0.2.0) (2026-11-10)
 
 
