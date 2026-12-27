@@ -455,10 +455,12 @@ def test_an_outage_after_a_refusal_stops_the_next_step(install, trained, monkeyp
 def test_a_run_goes_on_once_the_credential_is_accepted_again(install, trained, monkeypatch):
     """A refusal is forgotten after an answered report, so a later outage is only an outage."""
     gateway = install(sign_in=True, token=TOKEN)
+    refused = []
 
     def script(path, body):
         transition = (body.get("step"), body.get("status"))
-        if transition == ("validate-data", "succeeded"):
+        if transition == ("validate-data", "succeeded") and not refused:
+            refused.append(True)
             return gateway.refused()
         return httpx.Response(503) if transition == ("evaluate", "running") else None
 
@@ -468,33 +470,52 @@ def test_a_run_goes_on_once_the_credential_is_accepted_again(install, trained, m
     assert training.training_pipeline.fn("run-1", "prj-1")["accuracy"] > 0.8
 
 
-def _in_another_process(status: int) -> None:
-    """Send the saved reports again from a second process, as the serving process does
-    while Prefect runs the flow in one of its own."""
+def _in_another_process(code: str, status: int = 200, ends: int = 0) -> list[str]:
+    """Run code in a process of its own, as Prefect does with each flow, while the gateway
+    answers with status. Returns the step reports it sent."""
     script = f"""
-import httpx
+import httpx, json, os
 from pipelines import report
-client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response({status})))
+def answer(request):
+    body = json.loads(request.content)
+    print("sent", body["step"], body["status"], flush=True)
+    return httpx.Response({status})
+client = httpx.Client(transport=httpx.MockTransport(answer))
 report._client = lambda: client
-report.replay_outbox(deadline=0)
+report.PROGRESS_DEADLINE_SECONDS = 0
+report._terminal_deadline = lambda: 0
+{code}
 """
-    subprocess.run([sys.executable, "-c", script], check=True, timeout=60, cwd=Path(__file__).parents[1])
+    done = subprocess.run([sys.executable, "-c", script], timeout=60, cwd=Path(__file__).parents[1],
+                          stdout=subprocess.PIPE, text=True)
+    assert done.returncode == ends
+    return [line.removeprefix("sent ") for line in done.stdout.splitlines() if line.startswith("sent ")]
 
 
-@pytest.mark.parametrize("replays,ran", [([401], []), ([401, 200], ["train"]), ([503], ["train"])],
-                         ids=["refused", "accepted-again", "outage"])
-def test_training_does_not_start_after_another_process_was_refused(install, trained, monkeypatch, replays, ran):
+REPLAY = "report.replay_outbox()"
+
+
+def _outbox_files(kind: str) -> list[Path]:
+    return list(report_module._outbox_dir().glob(f"*.{kind}"))
+
+
+@pytest.mark.parametrize("retried,ran", [(401, []), (503, ["train"]), (200, ["train"])],
+                         ids=["refused", "outage", "accepted"])
+def test_a_run_sends_its_own_saved_reports_and_learns_the_answer(install, trained, monkeypatch, retried, ran):
+    """Prefect runs the flow in one process while another one replays reports. If that one
+    sent the reports of a live run, the run would not know that they were refused."""
     gateway = install(sign_in=True, token=TOKEN)
-    down = []
+    tried = []
 
     def script(path, body):
         transition = (body.get("step"), body.get("status"))
         if transition == ("validate-data", "succeeded"):
-            down.append(True)
+            tried.append(transition)
+            if len(tried) > 1:
+                return httpx.Response(retried)
         elif transition == ("train-model", "running"):
-            for status in replays:
-                _in_another_process(status)
-        return httpx.Response(503) if down and path.endswith("/steps") else None
+            assert _in_another_process(REPLAY, 401) == []
+        return httpx.Response(503) if tried and path.endswith("/steps") else None
 
     gateway.script = script
     ticks = iter(range(0, 1_000_000, 500))
@@ -504,28 +525,129 @@ def test_training_does_not_start_after_another_process_was_refused(install, trai
     else:
         with pytest.raises(report_module.GatewayCredentialError, match="KIONGA_TOKEN"):
             training.training_pipeline.fn("run-1", "prj-1")
-    assert trained == ran
+    assert trained == ran and len(tried) > 1
 
 
-def test_a_refusal_on_disk_is_private_bounded_and_not_a_report(install, monkeypatch, tmp_path):
+@pytest.mark.parametrize("end,ends", [("", 0), ("os._exit(9)", 9)], ids=["finished", "killed"])
+def test_reports_of_an_ended_process_are_sent_by_the_next(install, end, ends):
+    gateway = install(sign_in=True, token=TOKEN)
+    assert _in_another_process(f'report.report_step("run-1", "train-model", "failed", "x")\n{end}', 503, ends)
+    [saved], [lock] = _outbox_files("json"), _outbox_files("lock")
+    assert saved.stat().st_mode & 0o777 == lock.stat().st_mode & 0o777 == 0o600
+    assert report_module.replay_outbox() == {"delivered": 1, "rejected": 0, "pending": 0}
+    assert gateway.steps() == [("train-model", "failed")]
+    assert list(report_module._outbox_dir().iterdir()) == []
+
+
+def test_a_run_id_never_leaves_the_outbox(install, one_attempt):
     gateway = install(sign_in=True, token=TOKEN)
     gateway.script = lambda path, body: gateway.refused()
-    report_module.report_step("../run/1", "validate-data", "succeeded")
-    outbox = tmp_path / "report-outbox"
-    [marker] = outbox.glob("*.refused")
-    assert marker.stat().st_mode & 0o777 == 0o600 and TOKEN not in marker.read_text()
-    assert _saved() == [("validate-data", "succeeded")]
-    report_module.replay_outbox(deadline=0)
-    assert marker.exists()
-    old = time.time() - report_module.REFUSAL_KEPT_SECONDS - 60
-    os.utime(marker, (old, old))
+    report_module.report_step("../run/1", "train-model", "failed", "x")
+    assert len(_outbox_files("json")) == len(_outbox_files("lock")) == 1
+
+
+def test_a_run_that_starts_again_takes_over_its_saved_reports(install):
+    gateway = install(sign_in=True, token=TOKEN)
+    _in_another_process('report.report_step("run-1", "train-model", "failed", "x", attempt=1)', 503)
+    report_module.report_step("run-1", "train-model", "running", attempt=2)
+    assert gateway.steps() == [("train-model", "failed"), ("train-model", "running")]
+    assert _in_another_process(REPLAY) == [] and _saved() == []
+
+
+def test_only_one_process_sends_the_reports_of_a_run(install):
+    install(sign_in=True, token=TOKEN)
+    _save_report("train-model", 1)
+    assert _in_another_process(REPLAY) == []
+    with report_module._run_locks._lock:  # what the end of this process does
+        for descriptor in report_module._run_locks._held.values():
+            os.close(descriptor)
+        report_module._run_locks._held.clear()
+    assert _in_another_process(REPLAY) == ["train-model succeeded"]
+    assert _in_another_process(REPLAY) == []
+
+
+def test_a_lock_that_was_removed_meanwhile_is_not_a_lock(tmp_path, monkeypatch):
+    """Tidying removes a lock file. A process that opened it before must not rely on it."""
+    path, real, removed = tmp_path / "run.lock", report_module.fcntl.flock, []
+
+    def flock(descriptor, how):
+        if not removed:
+            removed.append(path.unlink())
+        real(descriptor, how)
+
+    monkeypatch.setattr(report_module.fcntl, "flock", flock)
+    locks, other = report_module._RunLocks(), report_module._RunLocks()
+    assert locks.hold(path, 0) and path.exists()
+    assert not other.hold(path, 0)
+    with other.borrow(path) as free:
+        assert not free
+    assert path.exists()
+
+
+def test_a_borrowed_run_can_be_kept(tmp_path):
+    path = tmp_path / "run.lock"
+    locks, other = report_module._RunLocks(), report_module._RunLocks()
+    with locks.borrow(path) as free:
+        assert free and not other.hold(path, 0) and locks.hold(path, 0)
+    assert not other.hold(path, 0)
+    with locks.borrow(path) as free:
+        assert free
+    assert path.exists()
+
+
+@pytest.mark.parametrize("broken", ["replace", "open"])
+def test_a_report_that_cannot_be_saved_leaves_nothing_behind(install, one_attempt, monkeypatch, capsys, broken):
+    gateway = install(sign_in=True, token=TOKEN)
+    gateway.script = lambda path, body: gateway.refused()
+
+    def fail(*_):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(report_module.os, broken, fail)
+    for _ in range(2):
+        report_module.report_step("run-1", "validate-data", "succeeded")
+    monkeypatch.undo()
+    printed = capsys.readouterr().out
+    assert "No space left on device" in printed and "step report lost" in printed and "kept" not in printed
+
+
+def test_failed_saves_do_not_pile_up(install, monkeypatch):
+    install(sign_in=True, token=TOKEN)
+    _save_report("validate-data", 1)
+    with monkeypatch.context() as broken:
+        broken.setattr(report_module.os, "replace", lambda *_: (_ for _ in ()).throw(OSError(28, "full")))
+        for seq in range(2, 5):
+            _save_report("train-model", seq)
+    assert _outbox_files("tmp") == [] and len(_outbox_files("json")) == 1
+    old, new = (report_module._outbox_dir() / name for name in ("a.tmp", "b.tmp"))
+    for path, age in ((old, report_module.PARTIAL_FILE_SECONDS + 60), (new, 0)):
+        path.write_text("partial")
+        os.utime(path, (time.time() - age, time.time() - age))
+    report_module.replay_outbox()
+    assert _outbox_files("tmp") == [new]
+
+
+def test_an_accepted_run_does_not_regain_an_old_refusal(install, one_attempt, monkeypatch):
+    """Another step of the run is accepted while this one waits for its answer."""
+    gateway = install(sign_in=True, token=TOKEN)
+    report_module._refusals.add("run-1", report_module.credential_error(401, "report runs"))
+    monkeypatch.setattr(report_module, "PROGRESS_DEADLINE_SECONDS", 0)
+    real = report_module._refusals.get
+
+    def get(run_id):
+        earlier = real(run_id)
+        report_module._refusals.clear(run_id)
+        return earlier
+
     gateway.script = lambda path, body: httpx.Response(503)
-    report_module.replay_outbox(deadline=0)
-    assert not marker.exists()
+    with monkeypatch.context() as patch:
+        patch.setattr(report_module._refusals, "get", get)
+        with pytest.raises(report_module.GatewayCredentialError):
+            report_module.report_step("run-1", "train-model", "running")
+    report_module.report_step("run-1", "evaluate", "running")
 
 
-def test_one_run_does_not_stop_for_the_refusal_of_another(monkeypatch):
-    monkeypatch.setenv(report_module.OUTBOX_VARIABLE, "")  # memory only, so it needs a limit
+def test_one_run_does_not_stop_for_the_refusal_of_another():
     refusals = report_module._Refusals(keep=2)
     for run in ("run-1", "run-2", "run-3"):
         refusals.add(run, report_module.credential_error(401, "report runs"))
@@ -534,9 +656,12 @@ def test_one_run_does_not_stop_for_the_refusal_of_another(monkeypatch):
     assert refusals.get("run-3") is None and refusals.get("run-2")
 
 
-@pytest.mark.parametrize("answer", [400, 503])
-def test_a_refused_replay_stops_only_its_own_run(install, one_attempt, monkeypatch, answer):
-    """Each run is judged by its own reports, whoever sent them."""
+@pytest.mark.parametrize("answer,saved", [
+    (400, [("train-model", "failed")]),  # the gateway read the first report and said no
+    (503, [("validate-data", "succeeded"), ("train-model", "failed")]),
+])
+def test_a_refused_replay_stops_only_its_own_run(install, one_attempt, monkeypatch, answer, saved):
+    """Each run is judged by its own reports."""
     gateway = install(sign_in=True, token=TOKEN)
     _save_report("validate-data", 1)
     gateway.script = lambda path, body: gateway.refused()
@@ -547,7 +672,7 @@ def test_a_refused_replay_stops_only_its_own_run(install, one_attempt, monkeypat
     report_module.report_step("run-2", "train-model", "running")
     with pytest.raises(report_module.GatewayCredentialError, match="KIONGA_TOKEN"):
         report_module.report_step("run-1", "train-model", "running")
-    assert _saved() == [("validate-data", "succeeded"), ("train-model", "failed")]
+    assert _saved() == saved
 
     # Accepted once, the run is an ordinary one again.
     gateway.script = lambda path, body: None

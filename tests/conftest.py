@@ -19,5 +19,6 @@ def isolated_reporting(monkeypatch, tmp_path):
     monkeypatch.setattr(report_module, "_client", lambda: client)
     # Tests share run IDs; a refusal in one must not reach the next.
     monkeypatch.setattr(report_module, "_refusals", report_module._Refusals())
+    monkeypatch.setattr(report_module, "_run_locks", report_module._RunLocks())
     yield
     client.close()
