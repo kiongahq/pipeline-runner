@@ -63,6 +63,19 @@ deployments named `kionga` and executes their runs. Optional limits:
 | `KIONGA_PIPELINE_REPORT_OUTBOX` | `~/.kionga/report-outbox` | Directory for terminal step reports not yet delivered, replayed at startup and every minute; empty disables it. Mount a volume here to keep reports across container re-creation |
 | `KIONGA_PIPELINE_PASSTHROUGH_ENV` | none | Comma-separated runner variables forwarded to every step container, for example `AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY` |
 
+### Sign-in
+
+When the gateway requires sign-in, set `KIONGA_TOKEN` on the runner to the
+gateway's `KIONGA_INTERNAL_TOKEN`. A gateway without sign-in needs no token.
+
+The runner checks the credential with the gateway at startup and again before the
+first step of every run. If the gateway refuses it (HTTP 401 or 403), the runner
+does not start, or the run stops before its first step, with a message that names
+`KIONGA_TOKEN` and never shows its value. Such a run cannot tell Kionga that it
+failed, because its reports are refused too: read the runner's log or the run in
+Prefect. A gateway that does not answer is not a refusal. The runner waits about 5
+seconds, starts anyway, and checks again before each run.
+
 ### Verify built-in training
 
 For a gateway-submitted `training-pipeline`, set `MLFLOW_TRACKING_URI` on the

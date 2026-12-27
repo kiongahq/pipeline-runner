@@ -23,7 +23,10 @@ executes it and reports every transition back to the gateway.
 
 ### `pipelines/serve.py`
 
-The entry point. Calls Prefect's `serve` with both flows' deployments.
+The entry point. Checks the gateway credential (`check_gateway_credential`), exits
+with a plain message if the gateway refuses it, then calls Prefect's `serve` with
+both flows' deployments. The check comes before the outbox replay, because a refused
+report is dropped.
 
 ### `pipelines/definition.py`
 
@@ -76,6 +79,14 @@ with running and succeeded or failed reports. `LogShipper` streams container out
 to `POST /api/v1/pipelines/runs/{id}/logs` in batches, up to the stream cap.
 Reporting is best effort: a gateway outage never fails a run.
 
+`check_gateway_credential` runs at startup and before the first step of both flows.
+It posts an empty batch to the run's logs endpoint, which passes the same sign-in
+and role checks as a report and stores nothing. 401 and 403 raise
+`GatewayCredentialError`, which names `KIONGA_TOKEN` and never its value. At startup
+there is no run yet, so the check uses a made-up run ID and "run not found" means the
+credential was accepted. No answer within 5 seconds counts as an outage, not a
+refusal.
+
 ### `pipelines/redact.py`
 
 `Redactor` masks known secret values with `***`. Each step attempt builds one from
@@ -106,7 +117,9 @@ console's Test dialog offers the model's own sample request.
 `test_pipeline_definition.py` drives the executor with a fake Docker client:
 layering and cycles, retries, cleanup, limits, the ready-set rules, output passing,
 reuse and log caps. `test_pipelines.py` covers the training tasks and reporting.
-`test_training_evidence.py` covers the result each training step reports.
+`test_training_evidence.py` covers the result each training step reports, and
+`test_gateway_credential.py` the credential check against a fake gateway with and
+without sign-in.
 `test_model_logging.py` logs the model to a SQLite MLflow in a temporary folder
 and checks its signature and input example.
 
@@ -128,8 +141,9 @@ and checks its signature and input example.
   allowlist.
 - **No secret value leaves the runner.** Everything sent to the gateway or kept in
   Prefect state passes through a `Redactor`.
-- **Reporting never fails a run.** Gateway errors are retried, then printed; an
-  undelivered terminal report waits in the outbox for the next start.
+- **A gateway outage never fails a run.** Gateway errors are retried, then printed;
+  an undelivered terminal report waits in the outbox for the next start. A refused
+  credential does stop a run, before its first step.
 - **Nothing is registered that was not saved.** A model reaches the gateway only with
   the artifact URI and version MLflow returned for this run.
 

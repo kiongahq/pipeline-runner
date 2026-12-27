@@ -16,7 +16,15 @@ from typing import Any
 
 from prefect import flow, task
 
-from .report import report_step, reported_step
+from .redact import runner_redactor
+from .report import (
+    auth_headers,
+    check_gateway_credential,
+    credential_error,
+    credential_refused,
+    report_step,
+    reported_step,
+)
 
 RANDOM_STATE = 7
 MODEL_NAME = "churn-classifier"
@@ -161,18 +169,33 @@ def register_with_control_plane(
 
     import httpx
 
-    response = httpx.post(
-        f"{gateway.rstrip('/')}/api/v1/models",
-        json={
-            "project_id": project_id,
-            "name": MODEL_NAME,
-            "version": version or os.environ.get("KIONGA_MODEL_VERSION") or str(int(_time.time())),
-            "artifact_uri": artifact_uri,
-            "metrics": metrics,
-        },
-        headers={"X-Kionga-Actor": "pipeline-engine", **({"Authorization": f"Bearer {os.environ['KIONGA_TOKEN']}"} if os.environ.get("KIONGA_TOKEN") else {})},
-        timeout=10,
-    ).raise_for_status()
+    saved = f"The model is saved at {artifact_uri}"
+    try:
+        response = httpx.post(
+            f"{gateway.rstrip('/')}/api/v1/models",
+            json={
+                "project_id": project_id,
+                "name": MODEL_NAME,
+                "version": version or os.environ.get("KIONGA_MODEL_VERSION") or str(int(_time.time())),
+                "artifact_uri": artifact_uri,
+                "metrics": metrics,
+            },
+            headers=auth_headers(),
+            timeout=10,
+        )
+    except httpx.HTTPError as error:
+        # The type only: a transport error can quote the request's headers.
+        raise RuntimeError(
+            f"Kionga did not confirm the model registration ({type(error).__name__}). {saved}; "
+            "check the Models page before running again."
+        ) from None
+    if credential_refused(response):
+        raise credential_error(response.status_code, f"register the model. {saved} but is not registered")
+    if not response.is_success:
+        answer = runner_redactor().redact(response.text)[:200]
+        raise RuntimeError(
+            f"Kionga did not register the model (HTTP {response.status_code}): {answer} {saved}."
+        )
     return response.json().get("id", "")
 
 
@@ -185,6 +208,8 @@ def training_pipeline(
     # Name-only runs keep this legacy deployment. The gateway sends the same
     # parameter envelope as definition-backed runs, but the deterministic example
     # flow uses none of it; the validate-data output says so.
+    if run_id:
+        check_gateway_credential(run_id)
     with reported_step(run_id, "validate-data") as step:
         if run_id:
             if not os.environ.get("KIONGA_URL", "").strip():

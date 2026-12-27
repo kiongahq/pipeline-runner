@@ -2,7 +2,9 @@
 
 Each flow reports its own step transitions to the control plane
 (``POST /api/v1/pipelines/runs/{id}/steps``), which recomputes run status and
-progress deterministically. Reporting never fails a run, but it is reliable:
+progress deterministically. A gateway outage never fails a run. A refused
+credential does, before the first step (``check_gateway_credential``), because
+nothing the run did would reach Kionga. Reporting is reliable:
 
 - Every report carries an ``Idempotency-Key`` (uuid5 of run, step, attempt and
   status), so a retried request names the same logical report, and an
@@ -48,6 +50,10 @@ BACKOFF_BASE_SECONDS = 0.5
 BACKOFF_CAP_SECONDS = 15.0
 REQUEST_TIMEOUT_SECONDS = 5.0
 OUTBOX_REPLAY_INTERVAL_SECONDS = 60.0
+CREDENTIAL_CHECK_SECONDS = 5.0
+# Stands in for a run ID at startup. The gateway checks the caller before it looks
+# the run up, so "run not found" is the answer to an accepted credential.
+CREDENTIAL_CHECK_RUN = "credential-check"
 
 _client_lock = threading.Lock()
 _shared_client: httpx.Client | None = None
@@ -133,17 +139,84 @@ def _outbox_write(report: dict[str, Any]) -> Path | None:
         return None
 
 
-def _headers(report: dict[str, Any]) -> dict[str, str]:
-    headers = {
-        "X-Kionga-Actor": "pipeline-engine",
-        "Idempotency-Key": report["idempotency_key"],
-        "X-Kionga-Report-Seq": str(report["seq"]),
-    }
-    # Read at send time, so a replayed report uses the current credential and
-    # the outbox never stores one.
+def auth_headers() -> dict[str, str]:
+    """Who is calling. The credential is read at send time, so a replayed report
+    uses the current one and the outbox never stores one."""
+    headers = {"X-Kionga-Actor": "pipeline-engine"}
     if token := os.environ.get("KIONGA_TOKEN"):
         headers["Authorization"] = f"Bearer {token}"
     return headers
+
+
+def _headers(report: dict[str, Any]) -> dict[str, str]:
+    return {
+        **auth_headers(),
+        "Idempotency-Key": report["idempotency_key"],
+        "X-Kionga-Report-Seq": str(report["seq"]),
+    }
+
+
+class GatewayCredentialError(RuntimeError):
+    """The gateway does not let this runner act."""
+
+
+def credential_error(status: int | None, action: str) -> GatewayCredentialError:
+    """Plain words for a refused credential: names KIONGA_TOKEN, never its value.
+    No status means the value cannot be sent at all."""
+    if status is None:
+        problem = "KIONGA_TOKEN ends in a space or line break, or has a character that cannot be sent"
+    elif os.environ.get("KIONGA_TOKEN"):
+        problem = f"Kionga refused the KIONGA_TOKEN set on the pipeline runner (HTTP {status})"
+    else:
+        problem = f"Kionga requires sign-in and KIONGA_TOKEN is not set on the pipeline runner (HTTP {status})"
+    return GatewayCredentialError(
+        f"{problem}, so the runner cannot {action}. Set KIONGA_TOKEN to the gateway's "
+        "KIONGA_INTERNAL_TOKEN and restart the runner."
+    )
+
+
+def credential_refused(response: httpx.Response) -> bool:
+    return response.status_code in (401, 403)
+
+
+def check_gateway_credential(run_id: str = "") -> bool:
+    """Ask the gateway whether this runner may report, before any work starts.
+
+    Posts an empty log batch: it passes the same sign-in and role checks as every
+    report and stores nothing. (GET /health is public and GET /me answers callers
+    that may not report, so neither proves it.) A gateway without sign-in accepts
+    it with no token.
+
+    Raises GatewayCredentialError when the gateway refuses the caller. Returns
+    False when it gave no answer within CREDENTIAL_CHECK_SECONDS, which is an
+    outage and not a refusal; the caller carries on.
+    """
+    gateway = os.environ.get("KIONGA_URL")
+    if not gateway:
+        return True
+    token = os.environ.get("KIONGA_TOKEN", "")
+    # The HTTP library would refuse these and quote the value in its error.
+    if token != token.rstrip() or not (token.isascii() and token.isprintable()):
+        raise credential_error(None, "report runs")
+    url = f"{gateway.rstrip('/')}/api/v1/pipelines/runs/{run_id or CREDENTIAL_CHECK_RUN}/logs"
+    end = time.monotonic() + CREDENTIAL_CHECK_SECONDS
+    delay = BACKOFF_BASE_SECONDS
+    while True:
+        try:
+            response = _client().post(url, json={"entries": []}, headers=auth_headers())
+        except (httpx.HTTPError, httpx.InvalidURL) as error:
+            reason = type(error).__name__
+        else:
+            if credential_refused(response):
+                raise credential_error(response.status_code, "report runs")
+            if response.status_code != 429 and response.status_code < 500:
+                return True
+            reason = f"HTTP {response.status_code}"
+        if time.monotonic() + delay > end:
+            print(f"Kionga gave no answer to the KIONGA_TOKEN check: {reason}")
+            return False
+        time.sleep(delay)
+        delay *= 2
 
 
 def _retry_after(response: httpx.Response) -> float | None:
@@ -341,11 +414,8 @@ def _post_logs(run_id: str, entries: list[dict]) -> None:
     gateway = os.environ.get("KIONGA_URL")
     if not gateway or not run_id or not entries:
         return
-    headers = {"X-Kionga-Actor": "pipeline-engine"}
-    if token := os.environ.get("KIONGA_TOKEN"):
-        headers["Authorization"] = f"Bearer {token}"
     try:
         httpx.post(f"{gateway.rstrip('/')}/api/v1/pipelines/runs/{run_id}/logs", json={"entries": entries},
-                   headers=headers, timeout=10).raise_for_status()
+                   headers=auth_headers(), timeout=10).raise_for_status()
     except httpx.HTTPError as error:
         print(f"log shipping failed ({len(entries)} lines): {error}")
