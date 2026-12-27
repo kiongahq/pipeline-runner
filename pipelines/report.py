@@ -40,7 +40,6 @@ import threading
 import time
 import traceback
 import uuid
-import weakref
 from collections import OrderedDict
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
@@ -116,10 +115,10 @@ _sequence = _Sequence()
 
 
 class _Turn:
-    """The place of one report. Whoever sends it holds the only lasting reference."""
+    """The place of one report among the reports of its step."""
 
-    def __init__(self, seq: int):
-        self.seq = seq
+    seq = 0
+    over = False
 
 
 class _StepTurns:
@@ -129,37 +128,33 @@ class _StepTurns:
     dropped. A lock would not keep the order: whoever gets it next may have come later.
     The number after its own is for the failure of a step that may not start.
 
-    An interrupt can come between any two lines, also in the cleanup. So the turns are held
-    by weak references: one that is not taken out ends with the call that made it."""
+    An interrupt can stop every call here half way, also leave. So the caller marks its turn
+    as over itself, and a turn that is over holds nobody up, wherever it is still listed."""
 
     def __init__(self):
-        self._active: dict[tuple[str, str], weakref.WeakSet[_Turn]] = {}
+        self._active: dict[tuple[str, str], list[_Turn]] = {}
         self._changed = threading.Condition()
 
-    @contextmanager
-    def take(self, run_id: str, step: str, until: float):
-        """Wait until then for the earlier reports of the step. Yields the number of this one,
-        and whether they are done."""
-        turn = None
-        try:
-            with self._changed:
-                turn = _Turn(_sequence.next(run_id, 2))
-                self._active.setdefault((run_id, step), weakref.WeakSet()).add(turn)
-                first = self._changed.wait_for(
-                    lambda: not self._earlier(run_id, step, turn.seq), max(0.0, until - time.monotonic())
-                )
-            yield turn.seq, first
-        finally:
-            with self._changed:
-                active = self._active.get((run_id, step), ())
-                if turn in active:
-                    active.remove(turn)
-                if not active:
-                    self._active.pop((run_id, step), None)
-                self._changed.notify_all()
+    def join(self, turn: _Turn, run_id: str, step: str, until: float) -> bool:
+        """Wait until then for the earlier reports of the step. Says whether they are done."""
+        with self._changed:
+            turn.seq = _sequence.next(run_id, 2)
+            self._active.setdefault((run_id, step), []).append(turn)
+            return self._changed.wait_for(
+                lambda: not self._earlier(run_id, step, turn.seq), max(0.0, until - time.monotonic())
+            )
+
+    def leave(self, turn: _Turn, run_id: str, step: str) -> None:
+        with self._changed:
+            turn.over = True
+            active = self._active.get((run_id, step), [])
+            active[:] = [other for other in active if not other.over]
+            if not active:
+                self._active.pop((run_id, step), None)
+            self._changed.notify_all()
 
     def _earlier(self, run_id: str, step: str, seq: int) -> bool:
-        return any(turn.seq < seq for turn in self._active.get((run_id, step), ()))
+        return any(turn.seq < seq and not turn.over for turn in self._active.get((run_id, step), ()))
 
     def waits(self, run_id: str, step: str, seq: int) -> bool:
         """An earlier report of the step is still on its way."""
@@ -575,9 +570,17 @@ def report_step(run_id: str, step: str, status: str, message: str = "", **facts)
         "payload": payload,
         "idempotency_key": report_key(run_id, step, facts.get("attempt"), status),
     }
-    with _step_turns.take(run_id, step, end) as (report["seq"], first):
-        with _sends(_saved_path(report) if terminal else None):
-            _send_report(gateway, report, terminal, end, not first)
+    turn = _Turn()
+    try:
+        try:
+            first = _step_turns.join(turn, run_id, step, end)
+            report["seq"] = turn.seq
+            with _sends(_saved_path(report) if terminal else None):
+                _send_report(gateway, report, terminal, end, not first)
+        finally:
+            _step_turns.leave(turn, run_id, step)
+    finally:
+        turn.over = True  # also when an interrupt stops leave
 
 
 def _send_report(gateway: str, report: dict[str, Any], terminal: bool, end: float, behind: bool) -> None:
