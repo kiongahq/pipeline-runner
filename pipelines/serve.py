@@ -17,8 +17,7 @@ from .training import training_pipeline
 
 
 def main() -> None:
-    # Before the outbox replay: a refused report is dropped, so replaying with a
-    # bad credential would lose reports that a corrected one can still deliver.
+    # A refusal now is one message at startup instead of one failed run after another.
     try:
         answered = check_gateway_credential()
     except GatewayCredentialError as error:

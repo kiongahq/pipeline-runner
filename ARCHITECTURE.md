@@ -25,8 +25,7 @@ executes it and reports every transition back to the gateway.
 
 The entry point. Checks the gateway credential (`check_gateway_credential`), exits
 with a plain message if the gateway refuses it, then calls Prefect's `serve` with
-both flows' deployments. The check comes before the outbox replay, because a refused
-report is dropped.
+both flows' deployments. A gateway that does not answer does not stop it.
 
 ### `pipelines/definition.py`
 
@@ -67,12 +66,14 @@ the gateway recomputes run status and progress. Each report carries an
 `X-Kionga-Report-Seq` header that increases strictly per run (seeded from the wall
 clock in microseconds, so it also increases across restarts). Both are headers
 because the gateway rejects unknown JSON fields. Transitions of one step are sent
-one at a time, in order. 5xx, 429 and transport errors are retried with
+one at a time, in order. 5xx, 429, redirects and transport errors are retried with
 exponential backoff and full jitter, up to 15 seconds for `running` and
 `KIONGA_PIPELINE_REPORT_DEADLINE_SECONDS` (default 120) for terminal reports;
 other 4xx answers are not retried. Terminal reports are written to the outbox
 (`KIONGA_PIPELINE_REPORT_OUTBOX`, default `~/.kionga/report-outbox`, files mode
-0600, no credentials) before sending and removed once the gateway answers.
+0600, no credentials) before sending and removed once the gateway accepts or rejects
+them. 401 and 403 are neither: the report stays, and replay stops at it until the
+credential is accepted.
 `serve.py` replays what is left, oldest first, from a background thread at startup
 and every minute, so a run finishes once the gateway is back, without a restart. `reported_step` brackets a block
 with running and succeeded or failed reports. `LogShipper` streams container output
@@ -87,7 +88,11 @@ and role checks as a report and stores nothing. 401 and 403 raise
 `GatewayCredentialError`, which names `KIONGA_TOKEN` and never its value. At startup
 there is no run yet, so the check uses a made-up run ID and "run not found" means the
 credential was accepted. No answer within 5 seconds counts as an outage, not a
-refusal.
+refusal. A refusal can therefore still come later: `report_step` raises
+`GatewayCredentialError` when a `running` report is refused, so the step does not
+start, and saves the step's failure in the outbox. A refused terminal report is saved
+without an error, because that step is over and the next one stops at its own
+`running` report.
 
 ### `pipelines/redact.py`
 
@@ -144,8 +149,8 @@ and checks its signature and input example.
 - **No secret value leaves the runner.** Everything sent to the gateway or kept in
   Prefect state passes through a `Redactor`.
 - **A gateway outage never fails a run.** Gateway errors are retried, then printed;
-  an undelivered terminal report waits in the outbox for the next start. A refused
-  credential does stop a run, before its first step.
+  an undelivered terminal report waits in the outbox. A refused credential does stop a
+  run: no step starts after one.
 - **Nothing is registered that was not saved.** A model reaches the gateway only with
   the artifact URI and version MLflow returned for this run.
 

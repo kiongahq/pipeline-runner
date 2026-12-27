@@ -73,7 +73,11 @@ first step of every run. If the gateway refuses it (HTTP 401 or 403), the runner
 does not start, or the run stops before its first step, with a message that names
 `KIONGA_TOKEN` and never shows its value. Such a run cannot tell Kionga that it
 failed, because its reports are refused too: read the runner's log or the run in
-Prefect. A gateway that does not answer is not a refusal. The runner waits about 5
+Prefect.
+
+If the token is refused later, during a run, the step in progress finishes and no
+further step starts. The final step reports are kept in the outbox and sent once
+the token is accepted, so set the right token and restart the runner. A gateway that does not answer is not a refusal. The runner waits about 5
 seconds, starts anyway, and checks again before each run.
 
 ### Verify built-in training

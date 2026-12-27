@@ -3,21 +3,23 @@
 Each flow reports its own step transitions to the control plane
 (``POST /api/v1/pipelines/runs/{id}/steps``), which recomputes run status and
 progress deterministically. A gateway outage never fails a run. A refused
-credential does, before the first step (``check_gateway_credential``), because
-nothing the run did would reach Kionga. Reporting is reliable:
+credential (401 or 403) does: no step starts after one, because nothing it did would
+reach Kionga. ``check_gateway_credential`` asks before the first step, and a refused
+``running`` report stops the run later. Reporting is reliable:
 
 - Every report carries an ``Idempotency-Key`` (uuid5 of run, step, attempt and
   status), so a retried request names the same logical report, and an
   ``X-Kionga-Report-Seq`` header that increases strictly per run.
 - Transitions of one step are sent one at a time in the order they happened, so
   a late ``running`` can never overtake that step's ``succeeded``.
-- 5xx, 429 and transport errors are retried with exponential backoff and jitter
-  up to a deadline; other 4xx responses are not retried.
+- 5xx, 429, redirects and transport errors are retried with exponential backoff and
+  jitter up to a deadline; other 4xx responses are not retried.
 - Diagnostics give a status code or an error type, never what the gateway or a proxy
   answered: that text can quote the request, credential included.
 - Terminal reports (succeeded, failed, skipped) are written to an on-disk outbox
-  before sending and removed once the gateway answers, so a report lost to a
-  gateway outage or a runner restart is replayed at startup and every minute.
+  before sending and removed once the gateway accepts or rejects them, so a report
+  lost to a gateway outage, a refused credential or a runner restart is replayed at
+  startup and every minute.
 
 The idempotency key and sequence travel as headers because the gateway rejects
 unknown JSON fields in the report body.
@@ -184,6 +186,12 @@ def credential_refused(response: httpx.Response) -> bool:
     return response.status_code in (401, 403)
 
 
+def _answered(response: httpx.Response) -> bool:
+    """The gateway read the request and said no. A redirect is not that: it comes from
+    something in front of it, such as a sign-in proxy, and nothing was stored."""
+    return 400 <= response.status_code < 500 and response.status_code != 429
+
+
 def check_gateway_credential(run_id: str = "") -> bool:
     """Ask the gateway whether this runner may report, before any work starts.
 
@@ -214,7 +222,7 @@ def check_gateway_credential(run_id: str = "") -> bool:
         else:
             if credential_refused(response):
                 raise credential_error(response.status_code, "report runs")
-            if response.status_code != 429 and response.status_code < 500:
+            if response.is_success or _answered(response):
                 return True
             reason = f"HTTP {response.status_code}"
         if time.monotonic() + delay > end:
@@ -233,7 +241,9 @@ def _retry_after(response: httpx.Response) -> float | None:
 
 def _deliver(gateway: str, report: dict[str, Any], deadline: float) -> str:
     """Send one report. Returns "delivered", "rejected" (a non-retryable
-    answer) or "pending" (the deadline passed while the gateway was failing)."""
+    answer) or "pending" (the deadline passed while the gateway was failing). Raises
+    GatewayCredentialError when the credential is refused: that says nothing about the
+    report, which can still be delivered with the right one."""
     sleep, clock = time.sleep, time.monotonic
     url = f"{gateway.rstrip('/')}/api/v1/pipelines/runs/{report['run_id']}/steps"
     label = f"{report['payload']['step']} -> {report['payload']['status']}"
@@ -243,15 +253,14 @@ def _deliver(gateway: str, report: dict[str, Any], deadline: float) -> str:
         wait: float | None = None
         try:
             response = _client().post(url, json=report["payload"], headers=_headers(report))
-        except httpx.TransportError as error:
+        except (httpx.HTTPError, httpx.InvalidURL) as error:
             reason = type(error).__name__
-        except httpx.HTTPError as error:
-            print(f"step report failed ({label}): {type(error).__name__}")
-            return "rejected"
         else:
-            if response.status_code < 400:
+            if response.is_success:
                 return "delivered"
-            if response.status_code != 429 and response.status_code < 500:
+            if credential_refused(response):
+                raise credential_error(response.status_code, "report runs")
+            if _answered(response):
                 print(f"step report rejected ({label}): HTTP {response.status_code}")
                 return "rejected"
             reason, wait = f"HTTP {response.status_code}", _retry_after(response)
@@ -268,7 +277,12 @@ def _deliver(gateway: str, report: dict[str, Any], deadline: float) -> str:
 
 def report_step(run_id: str, step: str, status: str, message: str = "", **facts) -> None:
     """Report a step transition. Optional facts: attempt, exit_code,
-    workload_kind, workload_id, image_digest, at (ISO-8601 UTC)."""
+    workload_kind, workload_id, image_digest, at (ISO-8601 UTC).
+
+    Raises GatewayCredentialError when the gateway refuses the credential of a
+    ``running`` report, so the step does not start; its failure is kept in the outbox.
+    A refused terminal report is kept there too, without an error: that step is over,
+    and the next one stops at its own ``running`` report."""
     gateway = os.environ.get("KIONGA_URL")
     if not gateway or not run_id:
         return
@@ -283,15 +297,28 @@ def report_step(run_id: str, step: str, status: str, message: str = "", **facts)
             "seq": _sequence.next(run_id),
         }
         path = _outbox_write(report) if terminal else None
-        outcome = _deliver(gateway, report, _terminal_deadline() if terminal else PROGRESS_DEADLINE_SECONDS)
+        try:
+            outcome = _deliver(gateway, report, _terminal_deadline() if terminal else PROGRESS_DEADLINE_SECONDS)
+        except GatewayCredentialError as refusal:
+            if terminal:
+                print(f"step report kept for later ({step} -> {status}): {refusal}")
+                return
+            _outbox_write({
+                "run_id": run_id,
+                "payload": {**payload, "status": "failed", "message": f"Not started. {refusal}"},
+                "idempotency_key": report_key(run_id, step, facts.get("attempt"), "failed"),
+                "seq": _sequence.next(run_id),
+            })
+            raise
         if path is not None and outcome != "pending":
             path.unlink(missing_ok=True)
 
 
 def replay_outbox(deadline: float | None = None) -> dict[str, int]:
     """Resend terminal reports a previous runner process could not deliver,
-    oldest first. Stops at the first report that is still pending, so the
-    gateway receives them in their original order."""
+    oldest first. Stops at the first report that is still pending or whose
+    credential is refused, and keeps the rest, so the gateway receives them in their
+    original order. Both count as pending."""
     counts = {"delivered": 0, "rejected": 0, "pending": 0}
     directory, gateway = _outbox_dir(), os.environ.get("KIONGA_URL")
     if directory is None or not gateway or not directory.is_dir():
@@ -304,7 +331,11 @@ def replay_outbox(deadline: float | None = None) -> dict[str, int]:
             print(f"discarding unreadable step report {path.name}: {type(error).__name__}")
             path.unlink(missing_ok=True)
             continue
-        outcome = _deliver(gateway, report, _terminal_deadline() if deadline is None else deadline)
+        try:
+            outcome = _deliver(gateway, report, _terminal_deadline() if deadline is None else deadline)
+        except GatewayCredentialError as refusal:
+            print(f"step reports kept for later: {refusal}")
+            outcome = "pending"
         counts[outcome] += 1
         if outcome == "pending":
             break
@@ -436,5 +467,6 @@ def _post_logs(run_id: str, entries: list[dict]) -> None:
     except (httpx.HTTPError, httpx.InvalidURL) as error:
         print(f"log shipping failed ({len(entries)} lines): {type(error).__name__}")
         return
+    # A refused credential stops the run at the next step report, not here.
     if not response.is_success:
         print(f"log shipping failed ({len(entries)} lines): HTTP {response.status_code}")

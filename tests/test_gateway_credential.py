@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import traceback
 
 import httpx
@@ -18,7 +19,7 @@ from pipelines import definition as definition_module
 from pipelines import report as report_module
 from pipelines import serve as serve_module
 from pipelines import training
-from tests.test_pipeline_definition import container_job
+from tests.test_pipeline_definition import FakeDockerClient, container_job
 
 TOKEN = "fake-service-value-for-tests"
 
@@ -327,3 +328,161 @@ def test_no_gateway_answer_is_printed_raised_or_stored(install, trained, one_att
     assert printed and "register-model" in sent
     for text in (printed, sent, stored, *raised):
         assert TOKEN not in text and "proxy diagnostic" not in text
+
+
+# A refusal that arrives after the check gave no answer, or in the middle of a run.
+
+
+def _saved() -> list[tuple[str, str]]:
+    paths = sorted(report_module._outbox_dir().glob("*.json"))
+    payloads = [json.loads(path.read_text())["payload"] for path in paths]
+    return [(payload["step"], payload["status"]) for payload in payloads]
+
+
+def _save_report(step: str, seq: int) -> None:
+    report_module._outbox_write({
+        "run_id": "run-1", "payload": {"step": step, "status": "succeeded", "message": ""},
+        "idempotency_key": report_module.report_key("run-1", step, 0, "succeeded"), "seq": seq,
+    })
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_saved_reports_survive_a_refusal_after_an_unanswered_start(
+    install, served, one_attempt, monkeypatch, capsys, status
+):
+    gateway = install(sign_in=True, token="wrong-value-for-tests")
+    gateway.refusal = status
+    _save_report("train-model", 1)
+    _save_report("evaluate", 2)
+    replayed = threading.Event()
+
+    def one_pass(stop):
+        report_module.replay_outbox()
+        replayed.set()
+
+    monkeypatch.setattr(serve_module, "replay_outbox_forever", one_pass)
+    monkeypatch.setattr(serve_module, "serve", lambda *flows: replayed.wait(5))
+
+    gateway.outages = [httpx.ConnectError("refused")]
+    serve_module.main()
+    assert replayed.is_set()
+    assert _saved() == [("train-model", "succeeded"), ("evaluate", "succeeded")]
+    # The first refusal holds the rest back instead of trying each of them.
+    assert gateway.steps() == [("train-model", "succeeded")]
+    printed = "".join(capsys.readouterr())
+    assert "KIONGA_TOKEN" in printed and "wrong-value-for-tests" not in printed
+
+    # Corrected and restarted: both arrive, in order.
+    monkeypatch.setenv("KIONGA_TOKEN", TOKEN)
+    gateway.requests.clear()
+    replayed.clear()
+    serve_module.main()
+    assert gateway.steps() == [("train-model", "succeeded"), ("evaluate", "succeeded")]
+    assert _saved() == []
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_refusal_after_an_unanswered_check_stops_before_the_work(
+    install, trained, one_attempt, monkeypatch, status
+):
+    gateway = install(sign_in=True, token="wrong-value-for-tests")
+    gateway.refusal = status
+    gateway.outages = [httpx.ConnectError("refused")]
+    prepared = []
+    monkeypatch.setattr(training, "validate_data", lambda: prepared.append("data"))
+    with pytest.raises(report_module.GatewayCredentialError, match="KIONGA_TOKEN"):
+        training.training_pipeline.fn("run-1", "prj-1")
+    assert prepared == [] and trained == []
+
+    # Kionga learns how the run ended once the token is right.
+    monkeypatch.setenv("KIONGA_TOKEN", TOKEN)
+    gateway.requests.clear()
+    report_module.replay_outbox()
+    assert gateway.steps() == [("validate-data", "failed")]
+    assert "KIONGA_TOKEN" in gateway.requests[-1][1]["message"]
+
+
+@pytest.mark.parametrize("step,status,ran,saved", [
+    ("validate-data", "succeeded", [], [("validate-data", "succeeded"), ("train-model", "failed")]),
+    ("train-model", "running", [], [("train-model", "failed")]),
+    ("train-model", "succeeded", ["train"], [("train-model", "succeeded"), ("evaluate", "failed")]),
+    ("register-model", "running", ["train"], [("register-model", "failed")]),
+])
+def test_a_token_revoked_during_a_run_stops_the_next_step(install, trained, monkeypatch, step, status, ran, saved):
+    gateway = install(sign_in=True, token=TOKEN)
+    gateway.refuse_from(step, status)
+    logged = []
+    monkeypatch.setattr(training, "log_to_mlflow", lambda *_: logged.append("saved"))
+    with pytest.raises(report_module.GatewayCredentialError, match="KIONGA_TOKEN"):
+        training.training_pipeline.fn("run-1", "prj-1")
+    assert trained == ran and logged == []
+    assert _saved() == saved
+
+
+def test_a_refused_failure_report_does_not_hide_the_failure(install, trained, monkeypatch):
+    gateway = install(sign_in=True, token=TOKEN)
+    gateway.refuse_from("train-model", "failed")
+
+    def broken(data):
+        raise ValueError("the data is unusable")
+
+    monkeypatch.setattr(training, "train_model", broken)
+    with pytest.raises(ValueError, match="the data is unusable"):
+        training.training_pipeline.fn("run-1", "prj-1")
+    assert _saved() == [("train-model", "failed")]
+
+
+def test_an_outage_during_a_run_does_not_stop_it(install, trained, monkeypatch):
+    gateway = install(sign_in=True, token=TOKEN)
+    gateway.script = lambda path, body: httpx.Response(503) if path.endswith("/steps") else None
+    ticks = iter(range(0, 1_000_000, 500))
+    monkeypatch.setattr(report_module.time, "monotonic", lambda: next(ticks))
+    assert training.training_pipeline.fn("run-1", "prj-1")["accuracy"] > 0.8
+    assert [status for _, status in _saved()] == ["succeeded"] * 4
+
+
+def test_a_token_revoked_during_a_container_stops_the_next_container(install, monkeypatch):
+    gateway = install(sign_in=True, token=TOKEN)
+    gateway.refuse_from("extract", "succeeded")
+    clients = []
+
+    def docker_client():
+        clients.append(FakeDockerClient([(0, [b"done\n"])]))
+        return clients[-1]
+
+    class Done:
+        def __init__(self, outcome):
+            self.outcome = outcome
+
+        def result(self):
+            if isinstance(self.outcome, Exception):
+                raise self.outcome
+            return self.outcome
+
+    def submit(*args):
+        try:
+            return Done(definition_module.run_container_job.fn(*args))
+        except Exception as error:
+            return Done(error)
+
+    monkeypatch.setattr(definition_module, "_docker_client", docker_client)
+    monkeypatch.setattr(definition_module.run_container_job, "submit", submit)
+    jobs = [
+        container_job(name="extract", depends_on=[], resources={}),
+        container_job(name="train", depends_on=["extract"], resources={}),
+        container_job(name="publish", depends_on=["train"], resources={}),
+    ]
+    with pytest.raises(definition_module.ContainerJobError, match="KIONGA_TOKEN"):
+        definition_module.pipeline_definition.fn("run-1", "prj-1", {}, {"jobs": jobs})
+    assert [len(client.containers.created) for client in clients] == [1, 0]
+    assert _saved() == [("extract", "succeeded"), ("train", "failed"), ("publish", "skipped")]
+
+
+def test_a_redirect_is_neither_an_accepted_credential_nor_a_delivery(install, one_attempt, monkeypatch):
+    """A sign-in proxy in front of the gateway answers with a redirect to its login page."""
+    gateway = install(sign_in=True, token=TOKEN)
+    gateway.script = lambda path, body: httpx.Response(302, headers={"Location": "http://login"})
+    _save_report("evaluate", 1)
+    assert report_module.check_gateway_credential() is False
+    assert report_module.replay_outbox(deadline=0) == {"delivered": 0, "rejected": 0, "pending": 1}
+    assert _saved() == [("evaluate", "succeeded")]
