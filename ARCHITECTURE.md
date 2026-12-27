@@ -89,7 +89,8 @@ length cap also has a dangling fragment of a secret masked.
 The `training-pipeline` flow. Fixed random seeds make its metrics identical in
 every environment. Each step passes a one-line summary of what it computed to
 `result()` on the object `reported_step` yields; it becomes the step's message and a
-run log line. The gateway's step report has no separate output field.
+run log line. The gateway's step report has no separate output field. The flow uses no
+run parameters, and `validate-data` names the ones it ignored.
 
 MLflow logging and gateway registration run only when `MLFLOW_TRACKING_URI` and
 `KIONGA_URL` are set. The model is logged with a signature

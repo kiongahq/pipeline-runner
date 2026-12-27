@@ -143,3 +143,25 @@ def test_reported_numbers_come_from_the_data(managed, monkeypatch):
     )
     assert "32 rows and 3 features" in messages["train-model"]
     assert messages["evaluate"].endswith("on 8 test rows")
+
+
+def test_ignored_parameters_are_named_without_their_values(managed):
+    training.training_pipeline.fn("run-1", "prj-1", {"max_iter": 90210, "C": "do-not-print"})
+    for message in (_messages(managed)["validate-data"], _logs(managed)[0]["message"]):
+        assert message.endswith('The built-in flow uses no parameters. Ignored: "C", "max_iter".')
+    assert "do-not-print" not in str(managed) and "90210" not in str(managed)
+
+
+def test_many_or_long_parameter_names_stay_bounded(managed):
+    names = {f"p{index:03d}" + "x" * 500: 1 for index in range(300)}
+    training.training_pipeline.fn("run-1", "prj-1", {**names, "a\nb": 1})
+    message = _messages(managed)["validate-data"]
+    assert '"a\\nb"' in message and "\n" not in message
+    assert message.endswith("and 296 more.")
+    assert len(message) <= 512 and _logs(managed)[0]["message"] == message
+
+
+@pytest.mark.parametrize("parameters", [None, {}])
+def test_no_parameters_no_notice(managed, parameters):
+    training.training_pipeline.fn("run-1", "prj-1", parameters)
+    assert "parameters" not in _messages(managed)["validate-data"]

@@ -9,6 +9,7 @@ is registered against the submitting project.
 
 from __future__ import annotations
 
+import json
 import os
 from collections import Counter
 from typing import Any
@@ -22,6 +23,9 @@ MODEL_NAME = "churn-classifier"
 # Training rows saved with the model as its input example. The features come
 # from make_classification, so they are synthetic and hold no personal data.
 INPUT_EXAMPLE_ROWS = 3
+# Ignored parameter names listed in the validate-data output, and their length.
+SHOWN_PARAMETERS = 5
+SHOWN_PARAMETER_CHARS = 40
 
 
 @task
@@ -86,6 +90,20 @@ def describe_model(model: Any, data: dict[str, Any]) -> str:
     return (
         f"Fitted {type(model).__name__} on {data['train_x'].shape[0]} rows and "
         f"{model.n_features_in_} features, random_state={model.get_params()['random_state']}"
+    )
+
+
+def ignored_parameters(parameters: dict[str, Any] | None) -> str:
+    """Say which run parameters had no effect. Names only: a value may be private."""
+    if not parameters:
+        return ""
+    names = sorted(str(name) for name in parameters)
+    # JSON quoting keeps a line break or control character in a name on one line.
+    shown = ", ".join(json.dumps(name[:SHOWN_PARAMETER_CHARS]) for name in names[:SHOWN_PARAMETERS])
+    more = len(names) - SHOWN_PARAMETERS
+    return (
+        f" The built-in flow uses no parameters. Ignored: {shown}"
+        + (f" and {more} more." if more > 0 else ".")
     )
 
 
@@ -158,9 +176,8 @@ def training_pipeline(
     parameters: dict[str, Any] | None = None,
 ) -> dict[str, float]:
     # Name-only runs keep this legacy deployment. The gateway sends the same
-    # parameter envelope as definition-backed runs, so accept user parameters even
-    # though the deterministic example flow does not consume them yet.
-    _ = parameters
+    # parameter envelope as definition-backed runs, but the deterministic example
+    # flow uses none of it; the validate-data output says so.
     with reported_step(run_id, "validate-data") as step:
         if run_id:
             for key in ("KIONGA_URL", "MLFLOW_TRACKING_URI"):
@@ -169,7 +186,7 @@ def training_pipeline(
             if not project_id:
                 raise ValueError("A managed training run requires project_id")
         data = validate_data()
-        step.result(describe_data(data))
+        step.result(describe_data(data) + ignored_parameters(parameters))
     with reported_step(run_id, "train-model") as step:
         model = train_model(data)
         step.result(describe_model(model, data))

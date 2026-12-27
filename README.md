@@ -81,6 +81,9 @@ the run ID and source `runner`:
 | `evaluate` | Accuracy and AUC on the test rows |
 | `register-model` | Model version, gateway model ID and artifact URI |
 
+The built-in flow uses no run parameters. If a run passes some, `validate-data`
+lists the names it ignored, without their values.
+
 Match the model ID and project in the registry before deploying.
 A missing artifact or registered version fails the managed run. The runner
 never substitutes a previous version. Log delivery is best effort, so
