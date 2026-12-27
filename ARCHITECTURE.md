@@ -93,7 +93,10 @@ run log line. The gateway's step report has no separate output field. The flow u
 run parameters, and `validate-data` names the ones it ignored.
 
 MLflow logging and gateway registration run only when `MLFLOW_TRACKING_URI` and
-`KIONGA_URL` are set. The model is logged with a signature
+`KIONGA_URL` are set. The gateway sets a model's quality gate from its metrics and does
+not check that the artifact exists, so `register_with_control_plane` refuses an empty
+artifact URI. A managed run with no model store stops at `validate-data` and reports
+`register-model` as skipped with the reason. The model is logged with a signature
 inferred from the training features and predictions, and with the first
 `INPUT_EXAMPLE_ROWS` training rows (synthetic) as its input example, so the
 console's Test dialog offers the model's own sample request.
@@ -127,6 +130,8 @@ and checks its signature and input example.
   Prefect state passes through a `Redactor`.
 - **Reporting never fails a run.** Gateway errors are retried, then printed; an
   undelivered terminal report waits in the outbox for the next start.
+- **Nothing is registered that was not saved.** A model reaches the gateway only with
+  the artifact URI and version MLflow returned for this run.
 
 ## How it connects to other components
 

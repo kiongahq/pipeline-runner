@@ -165,3 +165,20 @@ def test_many_or_long_parameter_names_stay_bounded(managed):
 def test_no_parameters_no_notice(managed, parameters):
     training.training_pipeline.fn("run-1", "prj-1", parameters)
     assert "parameters" not in _messages(managed)["validate-data"]
+
+
+def test_without_a_model_store_the_register_step_says_nothing_was_registered(managed, monkeypatch):
+    monkeypatch.delenv("MLFLOW_TRACKING_URI")
+    with pytest.raises(ValueError, match="MLFLOW_TRACKING_URI"):
+        training.training_pipeline.fn("run-1", "prj-1")
+    reason = _messages(managed, "skipped")["register-model"]
+    assert "Nothing was registered" in reason and "no model store is connected" in reason
+    assert "no model store is connected" in _messages(managed, "failed")["validate-data"]
+    assert not any(path == "models" for path, _ in managed)
+
+
+@pytest.mark.parametrize("artifact_uri", ["", "  "])
+def test_registration_refuses_an_artifact_that_was_not_saved(managed, artifact_uri):
+    with pytest.raises(ValueError, match="artifact"):
+        training.register_with_control_plane("prj-1", artifact_uri, {"accuracy": 0.9}, "7")
+    assert managed == []

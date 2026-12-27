@@ -16,7 +16,7 @@ from typing import Any
 
 from prefect import flow, task
 
-from .report import reported_step
+from .report import report_step, reported_step
 
 RANDOM_STATE = 7
 MODEL_NAME = "churn-classifier"
@@ -26,6 +26,9 @@ INPUT_EXAMPLE_ROWS = 3
 # Ignored parameter names listed in the validate-data output, and their length.
 SHOWN_PARAMETERS = 5
 SHOWN_PARAMETER_CHARS = 40
+NO_MODEL_STORE = (
+    "no model store is connected (MLFLOW_TRACKING_URI is not set on the pipeline runner)"
+)
 
 
 @task
@@ -144,11 +147,15 @@ def log_to_mlflow(
 def register_with_control_plane(
     project_id: str, artifact_uri: str, metrics: dict[str, float], version: str = ""
 ) -> str:
-    """Return the gateway model ID only after registering a concrete artifact."""
+    """Return the gateway model ID only after registering a concrete artifact.
+
+    The gateway requires an artifact URI and marks the quality gate as passed
+    from the metrics alone: it never checks that the artifact exists. So this
+    refuses to register anything that was not saved."""
     gateway = os.environ.get("KIONGA_URL")
     if not gateway or not project_id:
         return ""
-    if not artifact_uri:
+    if not artifact_uri.strip():
         raise ValueError("Cannot register without an MLflow artifact URI")
     import time as _time
 
@@ -180,9 +187,12 @@ def training_pipeline(
     # flow uses none of it; the validate-data output says so.
     with reported_step(run_id, "validate-data") as step:
         if run_id:
-            for key in ("KIONGA_URL", "MLFLOW_TRACKING_URI"):
-                if not os.environ.get(key, "").strip():
-                    raise ValueError(f"Set {key} on the training runner before submitting a run")
+            if not os.environ.get("KIONGA_URL", "").strip():
+                raise ValueError("Set KIONGA_URL on the training runner before submitting a run")
+            if not os.environ.get("MLFLOW_TRACKING_URI", "").strip():
+                # Reported here because the run stops before the register step.
+                report_step(run_id, "register-model", "skipped", f"Nothing was registered: {NO_MODEL_STORE}.")
+                raise ValueError(f"Nothing was trained: {NO_MODEL_STORE}, so the model could not be saved.")
             if not project_id:
                 raise ValueError("A managed training run requires project_id")
         data = validate_data()
@@ -198,7 +208,9 @@ def training_pipeline(
     with reported_step(run_id, "register-model") as step:
         artifact_uri, version = log_to_mlflow(model, metrics, data)
         if run_id and (not artifact_uri or not version):
-            raise ValueError("MLflow did not return a model URI and registered version")
+            raise ValueError(
+                "MLflow did not return a model URI and registered version, so nothing was registered"
+            )
         model_id = register_with_control_plane(project_id, artifact_uri, metrics, version)
         if run_id:
             if not model_id:

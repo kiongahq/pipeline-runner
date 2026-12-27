@@ -68,8 +68,10 @@ deployments named `kionga` and executes their runs. Optional limits:
 For a gateway-submitted `training-pipeline`, set `MLFLOW_TRACKING_URI` on the
 runner and give it access to the registry and artifact store, in addition to
 the Prefect and gateway settings above. A run with a run ID also needs a
-project ID. Missing settings fail validation. An offline call without a run
-ID can still compute metrics without registering a model.
+project ID. Missing settings fail validation. Without `MLFLOW_TRACKING_URI`
+nothing is trained, and `register-model` is reported as skipped with the reason:
+no model store is connected, so nothing was registered. An offline call without
+a run ID can still compute metrics without registering a model.
 
 Each step shows its result as the step's message, and in the gateway logs under
 the run ID and source `runner`:
