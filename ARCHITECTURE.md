@@ -79,9 +79,12 @@ Prefect runs each flow in a process of its own. While that process lives, only i
 the saved reports of its run: once each before the next report, oldest first. It
 therefore learns of every refusal itself. No report overtakes a saved one, because the
 end of a first attempt that arrives after the start of the second would fail the run. A
-terminal report keeps trying the earlier ones until its own deadline, then waits behind
-them. A `running` report is dropped, and the credential is checked without it. Only a step
-that is sending its own report at that moment is not waited for. A lock file per run (`flock`, released by the
+terminal report is saved first and keeps trying the earlier ones until its own deadline,
+then waits behind them. A `running` report is dropped, and the credential is checked
+without it. The earlier reports count towards the deadline of the step that sends them, and so
+does the wait while another step sends them, so a long backlog delays no step beyond its
+deadline by more than the request under way and one last one. Only a step that is sending its
+own report at that moment is not waited for, and no other step sends that report as well. A lock file per run (`flock`, released by the
 system when the process ends, even if it is killed) keeps other processes away. The
 serving process sends the reports of ended processes, oldest first, from a background
 thread at startup and every minute, so a run finishes once the gateway is back, without a

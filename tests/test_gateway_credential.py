@@ -646,6 +646,120 @@ def test_a_final_report_waits_for_the_earlier_ones_until_its_deadline(install, m
     assert 40 <= clock[0] - began <= 60 and len(_saved()) == 2
 
 
+@pytest.mark.parametrize(("status", "deadline"), [("running", 15), ("succeeded", 60)])
+@pytest.mark.parametrize("answer", [200, 503])
+def test_a_long_backlog_does_not_stretch_the_deadline(install, monkeypatch, status, deadline, answer):
+    """Slow answers to 100 earlier reports count towards the deadline of the step that sends them."""
+    gateway = install(sign_in=True, token=TOKEN)
+    monkeypatch.setattr(report_module, "PROGRESS_DEADLINE_SECONDS", 15)
+    monkeypatch.setattr(report_module, "_terminal_deadline", lambda: 60)
+    clock = [0.0]
+    monkeypatch.setattr(report_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(report_module.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    for seq in range(1, 101):
+        _save_report(f"node-{seq}", seq)
+
+    def slow(path, body):
+        clock[0] += 4
+        return httpx.Response(answer) if path.endswith("/steps") else None
+
+    gateway.script = slow
+    report_module.report_step("run-1", "evaluate", status)
+    assert clock[0] <= deadline + 2 * 4  # the request under way and one last one
+    if answer == 200:
+        assert clock[0] >= deadline - 4, "the time it has goes to the earlier reports"
+    assert ("evaluate", status) not in gateway.steps(), "it must not overtake the ones that are left"
+    assert (("evaluate", status) in _saved()) == (status == "succeeded")
+
+
+@pytest.mark.parametrize("status", ["running", "succeeded"])
+def test_a_step_does_not_wait_for_another_steps_backlog_beyond_its_deadline(install, monkeypatch, status):
+    gateway = install(sign_in=True, token=TOKEN)
+    monkeypatch.setattr(report_module, "PROGRESS_DEADLINE_SECONDS", 0.2)
+    monkeypatch.setattr(report_module, "_terminal_deadline", lambda: 0.2)
+    _save_report("train-model", 1)
+    step = threading.Thread(target=report_module.report_step, args=("run-1", "evaluate", status), daemon=True)
+    with report_module._saved_lock:  # another step sends the saved reports
+        step.start()
+        step.join(10)
+        waited_too_long = step.is_alive()
+    step.join(10)
+    assert not waited_too_long
+    assert gateway.steps() == []
+    assert _saved() == [("train-model", "succeeded")] + [("evaluate", "succeeded")] * (status == "succeeded")
+
+
+@pytest.mark.parametrize("moment", ["saved", "delivered"])
+def test_a_parallel_step_does_not_send_the_same_report_too(install, monkeypatch, moment):
+    """The other step reports just after the file is there, or just before it is removed."""
+    gateway = install(sign_in=True, token=TOKEN)
+    mine = report_module._step_lock("run-1", "train-model")
+    other = next(name for name in map("node-{}".format, range(1000))
+                 if report_module._step_lock("run-1", name) is not mine)
+    reported = []
+
+    def report_other():
+        if not reported:
+            reported.append(other)
+            step = threading.Thread(target=report_module.report_step, args=("run-1", other, "running"), daemon=True)
+            step.start()
+            step.join(10)
+            assert not step.is_alive()
+
+    write, unlink = report_module._outbox_write, Path.unlink
+
+    def outbox_write(report):
+        path = write(report)
+        if moment == "saved":
+            report_other()
+        return path
+
+    def remove(self, *args, **kwargs):
+        if moment == "delivered" and self.suffix == ".json":
+            report_other()
+        return unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(report_module, "_outbox_write", outbox_write)
+    monkeypatch.setattr(Path, "unlink", remove)
+    report_module.report_step("run-1", "train-model", "succeeded")
+    assert sorted(gateway.steps()) == sorted([("train-model", "succeeded"), (other, "running")])
+    assert _saved() == []
+
+
+def test_a_refusal_note_that_cannot_be_cleared_needs_an_accepted_report(install, one_attempt, monkeypatch, capsys):
+    """The next process still reads the old refusal, so an outage does not let it start work."""
+    gateway = install(sign_in=True, token=TOKEN)
+    monkeypatch.setattr(report_module, "_terminal_deadline", lambda: 0)
+    monkeypatch.setattr(report_module, "PROGRESS_DEADLINE_SECONDS", 0)
+    gateway.script = lambda path, body: gateway.refused()
+    report_module.report_step("run-1", "validate-data", "succeeded")
+    [lock] = _outbox_files("lock")
+
+    def broken(*_):
+        raise OSError(5, "Input/output error")
+
+    with monkeypatch.context() as failing:
+        failing.setattr(report_module.os, "ftruncate", broken)
+        gateway.script = lambda path, body: httpx.Response(503) if path.endswith("/steps") else None
+        report_module.report_step("run-1", "train-model", "running")
+    assert "KIONGA_TOKEN" in lock.read_text() and "note not updated" in capsys.readouterr().out
+
+    def next_process():
+        report_module._run_locks.close()
+        monkeypatch.setattr(report_module, "_refusals", report_module._Refusals())
+
+    next_process()
+    gateway.script = lambda path, body: httpx.Response(503)
+    with pytest.raises(report_module.GatewayCredentialError, match="KIONGA_TOKEN"):
+        report_module.report_step("run-1", "evaluate", "running")
+    next_process()
+    monkeypatch.setattr(report_module, "PROGRESS_DEADLINE_SECONDS", 15)
+    gateway.script = lambda path, body: None
+    report_module.report_step("run-1", "register-model", "running")
+    assert gateway.steps()[-1] == ("register-model", "running") and _saved() == []
+    assert lock.read_text() == ""
+
+
 def test_without_the_outbox_a_final_report_is_sent_at_once(install, monkeypatch):
     gateway = install(sign_in=True, token=TOKEN)
     _save_report("train-model", 1)

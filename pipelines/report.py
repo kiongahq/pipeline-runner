@@ -247,8 +247,10 @@ class _RunLocks:
 
 
 _run_locks = _RunLocks()
-# Saved reports that a step of this process is sending right now.
+# Saved reports that a step of this process is sending itself. A report is in here from
+# before its file exists until after the file is gone, so nobody else sends it too.
 _sending: set[Path] = set()
+# Held by the thread that sends other steps' saved reports.
 _saved_lock = threading.Lock()
 # The runs that a replay tries, in this order. The ones it tried go to the end.
 _turns: list[str] = []
@@ -286,12 +288,30 @@ def _leave_note(run_id: str) -> None:
             _run_locks.set_note(_lock_path(directory, run_id), str(_refusals.get(run_id) or ""))
 
 
+@contextmanager
+def _sends(path: Path | None):
+    """This thread alone sends the report that has, or will have, this file."""
+    if path is not None:
+        _sending.add(path)
+    try:
+        yield
+    finally:
+        _sending.discard(path)
+
+
+def _saved_path(report: dict[str, Any]) -> Path | None:
+    """The file that a report is saved in, or None without an outbox."""
+    if (directory := _outbox_dir()) is None:
+        return None
+    return directory / f"{report['seq']:020d}-{_run_name(report['run_id'])}-{report['idempotency_key']}.json"
+
+
 def _outbox_write(report: dict[str, Any]) -> Path | None:
     """Save one report, whole or not at all, in a file only this user can read."""
-    directory = _outbox_dir()
-    if directory is None:
+    path = _saved_path(report)
+    if path is None:
         return None
-    path = directory / f"{report['seq']:020d}-{_run_name(report['run_id'])}-{report['idempotency_key']}.json"
+    directory = path.parent
     temporary = path.with_suffix(f".{os.getpid()}-{threading.get_ident()}.tmp")
     try:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -389,7 +409,7 @@ class _Refusals:
 _refusals = _Refusals()
 
 
-def check_gateway_credential(run_id: str = "") -> bool:
+def check_gateway_credential(run_id: str = "", seconds: float | None = None) -> bool:
     """Ask the gateway whether this runner may report, before any work starts.
 
     Posts an empty log batch: it passes the same sign-in and role checks as every
@@ -398,8 +418,9 @@ def check_gateway_credential(run_id: str = "") -> bool:
     it with no token.
 
     Raises GatewayCredentialError when the gateway refuses the caller. Returns
-    False when it gave no answer within CREDENTIAL_CHECK_SECONDS, which is an
-    outage and not a refusal; the caller carries on.
+    False when it gave no answer within CREDENTIAL_CHECK_SECONDS, or the shorter time
+    given, which is an outage and not a refusal; the caller carries on. It always asks
+    once.
     """
     gateway = os.environ.get("KIONGA_URL")
     if not gateway:
@@ -409,7 +430,8 @@ def check_gateway_credential(run_id: str = "") -> bool:
     if token != token.rstrip() or not (token.isascii() and token.isprintable()):
         raise credential_error(None, "report runs")
     url = f"{gateway.rstrip('/')}/api/v1/pipelines/runs/{run_id or CREDENTIAL_CHECK_RUN}/logs"
-    end = time.monotonic() + CREDENTIAL_CHECK_SECONDS
+    limit = CREDENTIAL_CHECK_SECONDS if seconds is None else min(max(seconds, 0.0), CREDENTIAL_CHECK_SECONDS)
+    end = time.monotonic() + limit
     delay = BACKOFF_BASE_SECONDS
     while True:
         try:
@@ -485,70 +507,77 @@ def report_step(run_id: str, step: str, status: str, message: str = "", **facts)
 
     No report overtakes a saved one of its run, unless another step is sending that one
     right now. A terminal report waits for them in the outbox. A ``running`` one is
-    dropped, and the credential is checked without it."""
+    dropped, and the credential is checked without it.
+
+    All of it, the earlier reports included, shares one deadline. What may pass it is a
+    request that has begun, one last request (this report, or the credential check), and
+    the wait for a run that another process holds."""
     gateway = os.environ.get("KIONGA_URL")
     if not gateway or not run_id:
         return
     payload = {"step": step, "status": status, "message": runner_redactor().redact(message)}
     payload.update({key: value for key, value in facts.items() if value is not None})
     terminal = status in TERMINAL_STATUSES
+    end = time.monotonic() + (_terminal_deadline() if terminal else PROGRESS_DEADLINE_SECONDS)
+    report = {
+        "run_id": run_id,
+        "payload": payload,
+        "idempotency_key": report_key(run_id, step, facts.get("attempt"), status),
+    }
     with _step_lock(run_id, step):
-        older = _send_saved_of(gateway, run_id)
-        report = {
-            "run_id": run_id,
-            "payload": payload,
-            "idempotency_key": report_key(run_id, step, facts.get("attempt"), status),
-            "seq": _sequence.next(run_id),
-        }
-        path = _outbox_write(report) if terminal else None
+        report["seq"] = _sequence.next(run_id)
+        with _sends(_saved_path(report) if terminal else None):
+            _send_report(gateway, report, terminal, end)
+
+
+def _send_report(gateway: str, report: dict[str, Any], terminal: bool, end: float) -> None:
+    """Send one report of report_step before end. A terminal one is saved first, so it
+    outlives this process while the earlier ones are sent."""
+    run_id, payload = report["run_id"], report["payload"]
+    step, status = payload["step"], payload["status"]
+    path = _outbox_write(report) if terminal else None
+    try:
         if path is not None:
-            _sending.add(path)
-        try:
-            if path is not None:
-                outcome = _deliver_after(gateway, report, older)
-            elif older == "refused" and not terminal:
+            outcome = _deliver_after(gateway, report, end)
+        else:
+            older = _send_saved_of(gateway, run_id, end)
+            if older == "refused" and not terminal:
                 outcome = "pending"  # the refusal is known and stops the step below
             elif older and not terminal:
-                outcome = "accepted" if check_gateway_credential(run_id) else "pending"
+                outcome = "accepted" if check_gateway_credential(run_id, end - time.monotonic()) else "pending"
             else:
                 # Without the outbox a late order is better than no report.
-                outcome = _deliver(gateway, report, _terminal_deadline() if terminal else PROGRESS_DEADLINE_SECONDS)
-        except GatewayCredentialError as error:
-            outcome, refusal = "refused", error
-            _refused(run_id, refusal)
-        else:
-            refusal = _refusals.get(run_id)
-        finally:
-            if path is not None:
-                _sending.discard(path)
-        if outcome in ("delivered", "accepted"):
-            _refused(run_id, None)
-        if outcome in ("delivered", "rejected") and path is not None:
-            path.unlink(missing_ok=True)
-        if terminal:
-            if outcome == "refused":
-                kept = "kept for later" if path else "lost"
-                print(f"step report {kept} ({step} -> {status}): {refusal}")
-        elif outcome not in ("delivered", "accepted") and refusal is not None:
-            _outbox_write({
-                "run_id": run_id,
-                "payload": {**payload, "status": "failed", "message": f"Not started. {refusal}"},
-                "idempotency_key": report_key(run_id, step, facts.get("attempt"), "failed"),
-                "seq": _sequence.next(run_id),
-            })
-            _leave_note(run_id)
-            raise refusal
+                outcome = _deliver(gateway, report, max(0.0, end - time.monotonic()))
+    except GatewayCredentialError as error:
+        outcome, refusal = "refused", error
+        _refused(run_id, refusal)
+    else:
+        refusal = _refusals.get(run_id)
+    if outcome in ("delivered", "accepted"):
+        _refused(run_id, None)
+    if outcome in ("delivered", "rejected") and path is not None:
+        path.unlink(missing_ok=True)
+    if terminal:
+        if outcome == "refused":
+            kept = "kept for later" if path else "lost"
+            print(f"step report {kept} ({step} -> {status}): {refusal}")
+    elif outcome not in ("delivered", "accepted") and refusal is not None:
+        _outbox_write({
+            "run_id": run_id,
+            "payload": {**payload, "status": "failed", "message": f"Not started. {refusal}"},
+            "idempotency_key": report_key(run_id, step, payload.get("attempt"), "failed"),
+            "seq": _sequence.next(run_id),
+        })
+        _leave_note(run_id)
+        raise refusal
 
 
-def _deliver_after(gateway: str, report: dict[str, Any], older: str) -> str:
-    """Send a saved terminal report once no older one of its run waits. older is what
-    _send_saved_of returned; all of it shares the deadline of a terminal report."""
-    end = time.monotonic() + _terminal_deadline()
+def _deliver_after(gateway: str, report: dict[str, Any], end: float) -> str:
+    """Send a saved terminal report once no earlier one of its run waits."""
     delay = BACKOFF_BASE_SECONDS
-    while older == "pending" and time.monotonic() + delay < end:
+    while (older := _send_saved_of(gateway, report["run_id"], end)) == "pending" and time.monotonic() + delay < end:
         time.sleep(delay)
         delay = min(BACKOFF_CAP_SECONDS, 2 * delay)
-        older = _send_saved_of(gateway, report["run_id"])
     if not older:
         return _deliver(gateway, report, max(0.0, end - time.monotonic()))
     if older == "refused" and (refusal := _refusals.get(report["run_id"])):
@@ -587,26 +616,33 @@ def _read_saved(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _send_saved_of(gateway: str, run_id: str) -> str:
+def _send_saved_of(gateway: str, run_id: str, end: float) -> str:
     """Try each saved report of this run once, oldest first, before its next one. The
     first that stays holds back the rest. Returns why it stays, "pending", "refused" or
-    "unavailable" for a file that cannot be used now, or nothing when none is left."""
+    "unavailable" for a file that cannot be used now, or nothing when none is left.
+    After end it starts no further one, and those left are "pending" too."""
     directory = _outbox_dir()
     if directory is None or not directory.is_dir():
         return ""
-    with _saved_lock:
-        try:
-            for path in sorted(directory.glob(f"*-{_run_name(run_id)}-*.json")):
-                if path in _sending:
-                    continue
-                if not _hold_run(directory, run_id):
-                    return "unavailable"
-                report = _read_saved(path)
-                if report and (outcome := _send_saved(gateway, path, report, 0)) in ("pending", "refused"):
-                    return outcome
-        except OSError as error:
-            print(f"step report outbox unavailable ({directory}): {error.strerror or type(error).__name__}")
-            return "unavailable"
+    if not _saved_lock.acquire(timeout=max(0.0, end - time.monotonic())):
+        return "pending"  # another step is still sending them
+    try:
+        tried = False
+        for path in sorted(directory.glob(f"*-{_run_name(run_id)}-*.json")):
+            if path in _sending:
+                continue
+            if tried and time.monotonic() >= end:
+                return "pending"
+            if not _hold_run(directory, run_id):
+                return "unavailable"
+            report, tried = _read_saved(path), True
+            if report and (outcome := _send_saved(gateway, path, report, 0)) in ("pending", "refused"):
+                return outcome
+    except OSError as error:
+        print(f"step report outbox unavailable ({directory}): {error.strerror or type(error).__name__}")
+        return "unavailable"
+    finally:
+        _saved_lock.release()
     return ""
 
 
@@ -638,8 +674,8 @@ def replay_outbox(deadline: float = 0) -> dict[str, int]:
         for path in saved[run]:
             outcome = ""
             try:
-                with _run_locks.borrow(directory / f"{run}.lock") as free:
-                    if free and (report := _read_saved(path)):
+                with _run_locks.borrow(directory / f"{run}.lock") as free, _saved_lock:
+                    if free and path not in _sending and (report := _read_saved(path)):
                         outcome = _send_saved(gateway, path, report, deadline)
             except OSError as error:
                 print(f"step report kept for later ({path.name}): {error.strerror or type(error).__name__}")
