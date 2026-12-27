@@ -5,6 +5,7 @@ literal credential."""
 from __future__ import annotations
 
 import json
+import traceback
 
 import pytest
 
@@ -151,3 +152,49 @@ def test_report_step_redacts_runner_credentials_from_any_message(monkeypatch):
     monkeypatch.setattr(report_module, "_client", lambda: client)
     report_module.report_step("run-1", "train-model", "failed", f"boom {secret}")
     assert sent and secret not in sent[0]["message"]
+
+
+def test_an_error_leaving_a_training_step_carries_no_secret(monkeypatch):
+    """Prefect stores and logs the exception with its causes, outside the gateway."""
+    secret = fake("mlflow")
+    monkeypatch.setenv("MLFLOW_TRACKING_PASSWORD", secret)
+    monkeypatch.setattr(report_module, "report_step", lambda *args, **facts: None)
+    with pytest.raises(RuntimeError) as caught:
+        with report_module.reported_step("run-1", "register-model"):
+            try:
+                raise OSError(f"login with {secret} failed")
+            except OSError as error:
+                raise ValueError("MLflow is unavailable") from error
+    text = "".join(traceback.format_exception(caught.value))
+    assert secret not in text and "ValueError: MLflow is unavailable" in text
+
+
+def test_an_ordinary_error_leaves_a_training_step_unchanged(monkeypatch):
+    monkeypatch.setattr(report_module, "report_step", lambda *args, **facts: None)
+    original = ValueError("plain")
+    with pytest.raises(ValueError) as caught:
+        with report_module.reported_step("run-1", "evaluate"):
+            raise original
+    assert caught.value is original
+
+
+def test_a_container_engine_error_carries_no_secret(monkeypatch, capsys):
+    secret = fake("engine")
+
+    class Container:
+        id = "c1"
+
+        def start(self):
+            raise OSError(f"cannot start with DB_PASSWORD={secret}")
+
+        def logs(self, **kwargs):
+            return b""
+
+        def remove(self, force):
+            raise OSError(f"cannot remove DB_PASSWORD={secret}")
+
+    monkeypatch.setattr(pipeline_module, "_create_container", lambda client, kwargs: Container())
+    with pytest.raises(pipeline_module.ContainerJobError) as caught:
+        pipeline_module._run_container_attempt(None, {"environment": {"DB_PASSWORD": secret}}, 5)
+    assert "container cleanup failed" in "".join(printed := capsys.readouterr())
+    assert secret not in "".join(traceback.format_exception(caught.value)) + "".join(printed)

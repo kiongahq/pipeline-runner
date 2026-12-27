@@ -416,7 +416,7 @@ def _run_container_attempt(client: Any, kwargs: dict[str, Any], timeout: int, ru
             ),
             None,
             facts.get("workload_id", ""),
-        ) from error
+        ) from None  # Prefect logs causes, and this one is not masked
     finally:
         if follower is not None:
             follower.join(timeout=5)
@@ -426,7 +426,7 @@ def _run_container_attempt(client: Any, kwargs: dict[str, Any], timeout: int, ru
             try:
                 container.remove(force=True)
             except Exception as error:
-                print(f"container cleanup failed: {error}")
+                print(f"container cleanup failed: {redactor.redact(str(error))}")
 
 
 def _job_timeout(job: dict[str, Any]) -> int:

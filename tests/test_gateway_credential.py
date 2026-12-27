@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import traceback
 
 import httpx
 import pytest
@@ -276,3 +277,53 @@ def test_a_rejected_registration_is_called_a_rejection(install, trained):
     gateway.models_answer = httpx.Response(422, json={"error": "validation_error"})
     with pytest.raises(RuntimeError, match="did not register the model .HTTP 422"):
         training.training_pipeline.fn("run-1", "prj-1")
+
+
+@pytest.fixture
+def one_attempt(monkeypatch):
+    """The credential check tries once, so a single outage leaves it without an answer."""
+    monkeypatch.setattr(report_module, "CREDENTIAL_CHECK_SECONDS", 0)
+
+
+# Nothing the gateway or a proxy sends back is printed: it may quote the request.
+
+ECHO = f"proxy diagnostic: authorization was Bearer {TOKEN}"
+ECHOES = [
+    *(pytest.param(lambda status=status: httpx.Response(status, text=ECHO), id=str(status))
+      for status in (302, 400, 401, 403, 404, 409, 422, 500, 502)),
+    pytest.param(lambda: httpx.ReadTimeout(ECHO), id="timeout"),
+    pytest.param(lambda: httpx.LocalProtocolError(ECHO), id="protocol-error"),
+    pytest.param(lambda: httpx.DecodingError(ECHO), id="decoding-error"),
+]
+
+
+@pytest.mark.parametrize("answer", ECHOES)
+def test_no_gateway_answer_is_printed_raised_or_stored(install, trained, one_attempt, monkeypatch, capsys, answer):
+    gateway = install(sign_in=True, token=TOKEN)
+    ticks = iter(range(0, 1_000_000, 500))
+    monkeypatch.setattr(report_module.time, "monotonic", lambda: next(ticks))
+    raised = []
+
+    def attempt(call, *args):
+        try:
+            call(*args)
+        except Exception as error:
+            raised.append("".join(traceback.format_exception(error)))
+
+    # Only the models endpoint misbehaves, so its error reaches a step message.
+    gateway.script = lambda path, body: answer() if path.endswith("/models") else None
+    attempt(training.training_pipeline.fn, "run-1", "prj-1")
+    sent = json.dumps([body for _, body in gateway.requests])
+
+    gateway.script = lambda path, body: answer()
+    attempt(report_module.report_step, "run-1", "train-model", "running")
+    attempt(report_module.report_step, "run-1", "train-model", "succeeded")
+    attempt(report_module.replay_outbox)
+    attempt(report_module.report_training_output, "run-1", "train-model", "ok")
+    attempt(report_module.check_gateway_credential, "run-1")
+    attempt(training.training_pipeline.fn, "run-1", "prj-1")
+    stored = "".join(path.read_text() for path in report_module._outbox_dir().glob("*"))
+    printed = "".join(capsys.readouterr())
+    assert printed and "register-model" in sent
+    for text in (printed, sent, stored, *raised):
+        assert TOKEN not in text and "proxy diagnostic" not in text

@@ -13,6 +13,8 @@ nothing the run did would reach Kionga. Reporting is reliable:
   a late ``running`` can never overtake that step's ``succeeded``.
 - 5xx, 429 and transport errors are retried with exponential backoff and jitter
   up to a deadline; other 4xx responses are not retried.
+- Diagnostics give a status code or an error type, never what the gateway or a proxy
+  answered: that text can quote the request, credential included.
 - Terminal reports (succeeded, failed, skipped) are written to an on-disk outbox
   before sending and removed once the gateway answers, so a report lost to a
   gateway outage or a runner restart is replayed at startup and every minute.
@@ -28,6 +30,7 @@ import os
 import random
 import threading
 import time
+import traceback
 import uuid
 from collections import OrderedDict
 from contextlib import contextmanager
@@ -137,7 +140,7 @@ def _outbox_write(report: dict[str, Any]) -> Path | None:
         os.replace(temporary, path)
         return path
     except OSError as error:
-        print(f"step report outbox unavailable ({directory}): {error}")
+        print(f"step report outbox unavailable ({directory}): {error.strerror or type(error).__name__}")
         return None
 
 
@@ -241,15 +244,15 @@ def _deliver(gateway: str, report: dict[str, Any], deadline: float) -> str:
         try:
             response = _client().post(url, json=report["payload"], headers=_headers(report))
         except httpx.TransportError as error:
-            reason = str(error) or type(error).__name__
+            reason = type(error).__name__
         except httpx.HTTPError as error:
-            print(f"step report failed ({label}): {error}")
+            print(f"step report failed ({label}): {type(error).__name__}")
             return "rejected"
         else:
             if response.status_code < 400:
                 return "delivered"
             if response.status_code != 429 and response.status_code < 500:
-                print(f"step report rejected ({label}): HTTP {response.status_code} {response.text[:200]}")
+                print(f"step report rejected ({label}): HTTP {response.status_code}")
                 return "rejected"
             reason, wait = f"HTTP {response.status_code}", _retry_after(response)
         failures += 1
@@ -298,7 +301,7 @@ def replay_outbox(deadline: float | None = None) -> dict[str, int]:
             report = json.loads(path.read_text())
             _ = (report["payload"]["step"], report["run_id"], int(report["seq"]), report["idempotency_key"])
         except (OSError, ValueError, KeyError, TypeError) as error:
-            print(f"discarding unreadable step report {path.name}: {error}")
+            print(f"discarding unreadable step report {path.name}: {type(error).__name__}")
             path.unlink(missing_ok=True)
             continue
         outcome = _deliver(gateway, report, _terminal_deadline() if deadline is None else deadline)
@@ -320,7 +323,7 @@ def replay_outbox_forever(stop: threading.Event, interval: float = OUTBOX_REPLAY
             if counts["delivered"] or counts["rejected"]:
                 print(f"replayed undelivered step reports: {counts}")
         except Exception as error:  # reporting never takes the runner down
-            print(f"step report replay failed: {error}")
+            print(f"step report replay failed: {type(error).__name__}")
         if stop.wait(interval):
             return
 
@@ -345,13 +348,19 @@ def _result_line(message: str) -> str:
 def reported_step(run_id: str, step: str):
     """running -> succeeded/failed bracket around one pipeline step. The step
     calls result() on the yielded object to show what it computed; the message
-    goes to the run log at once and to the step output when the step succeeds."""
+    goes to the run log at once and to the step output when the step succeeds.
+
+    Prefect logs and stores the exception a step raises, with its causes, so one that
+    holds a credential is replaced by a masked one."""
     report_step(run_id, step, "running")
     output = StepResult(run_id, step)
     try:
         yield output
     except Exception as error:
         report_step(run_id, step, "failed", str(error))
+        redactor, text = runner_redactor(), "".join(traceback.format_exception(error))
+        if redactor.redact(text) != text:
+            raise RuntimeError(redactor.redact(f"{type(error).__name__}: {error}")) from None
         raise
     report_step(run_id, step, "succeeded", output.message)
 
@@ -422,7 +431,10 @@ def _post_logs(run_id: str, entries: list[dict]) -> None:
     if not gateway or not run_id or not entries:
         return
     try:
-        httpx.post(f"{gateway.rstrip('/')}/api/v1/pipelines/runs/{run_id}/logs", json={"entries": entries},
-                   headers=auth_headers(), timeout=10).raise_for_status()
-    except httpx.HTTPError as error:
-        print(f"log shipping failed ({len(entries)} lines): {error}")
+        response = httpx.post(f"{gateway.rstrip('/')}/api/v1/pipelines/runs/{run_id}/logs",
+                              json={"entries": entries}, headers=auth_headers(), timeout=10)
+    except (httpx.HTTPError, httpx.InvalidURL) as error:
+        print(f"log shipping failed ({len(entries)} lines): {type(error).__name__}")
+        return
+    if not response.is_success:
+        print(f"log shipping failed ({len(entries)} lines): HTTP {response.status_code}")

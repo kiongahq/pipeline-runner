@@ -77,7 +77,9 @@ other 4xx answers are not retried. Terminal reports are written to the outbox
 and every minute, so a run finishes once the gateway is back, without a restart. `reported_step` brackets a block
 with running and succeeded or failed reports. `LogShipper` streams container output
 to `POST /api/v1/pipelines/runs/{id}/logs` in batches, up to the stream cap.
-Reporting is best effort: a gateway outage never fails a run.
+Reporting is best effort: a gateway outage never fails a run. Diagnostics print a
+status code or an error type, never the text of an answer or a transport error, which
+can quote the request with its credential.
 
 `check_gateway_credential` runs at startup and before the first step of both flows.
 It posts an empty batch to the run's logs endpoint, which passes the same sign-in
