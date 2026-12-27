@@ -92,6 +92,9 @@ def test_missing_mlflow_identity_is_not_a_registration(managed, monkeypatch, res
     monkeypatch.setattr(training, "log_to_mlflow", lambda *_: result)
     with pytest.raises(ValueError, match="registered version"):
         training.training_pipeline.fn("run-1", "prj-1")
+    # MLflow may have saved the model before it answered without these.
+    assert "MLflow may still have saved" in managed[-1][1]["message"]
+    assert "nothing was registered" not in managed[-1][1]["message"]
     assert managed[-1][1]["status"] == "failed"
     assert not any(path == "models" for path, _ in managed)
 

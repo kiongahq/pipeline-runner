@@ -163,6 +163,14 @@ def log_to_mlflow(
         return info.model_uri, version
 
 
+def _unconfirmed(reason: str, artifact_uri: str) -> RuntimeError:
+    """The gateway may have stored the model before the answer was lost or replaced."""
+    return RuntimeError(
+        f"Kionga did not confirm the model registration ({reason}), so it may or may not be "
+        f"registered. The model is saved at {artifact_uri}; check the Models page before running again."
+    )
+
+
 def register_with_control_plane(
     project_id: str, artifact_uri: str, metrics: dict[str, float], version: str = ""
 ) -> str:
@@ -181,33 +189,40 @@ def register_with_control_plane(
     import httpx
 
     saved = f"The model is saved at {artifact_uri}"
+    body = {
+        "project_id": project_id,
+        "name": MODEL_NAME,
+        "version": version or os.environ.get("KIONGA_MODEL_VERSION") or str(int(_time.time())),
+        "artifact_uri": artifact_uri,
+        "metrics": metrics,
+    }
     try:
         response = httpx.post(
             f"{gateway.rstrip('/')}/api/v1/models",
-            json={
-                "project_id": project_id,
-                "name": MODEL_NAME,
-                "version": version or os.environ.get("KIONGA_MODEL_VERSION") or str(int(_time.time())),
-                "artifact_uri": artifact_uri,
-                "metrics": metrics,
-            },
+            json=body,
             headers=auth_headers(),
             timeout=10,
         )
     except httpx.HTTPError as error:
-        # The type only: a transport error can quote the request's headers.
-        raise RuntimeError(
-            f"Kionga did not confirm the model registration ({type(error).__name__}). {saved}; "
-            "check the Models page before running again."
-        ) from None
+        # Status codes and types only: an error or an answer can quote the request.
+        raise _unconfirmed(type(error).__name__, artifact_uri) from None
+    status = response.status_code
     if credential_refused(response):
-        raise credential_error(response.status_code, f"register the model. {saved} but is not registered")
-    if not response.is_success:
-        answer = runner_redactor().redact(response.text)[:200]
+        raise credential_error(status, f"register the model. {saved} but is not registered")
+    if status == 409:
         raise RuntimeError(
-            f"Kionga did not register the model (HTTP {response.status_code}): {answer} {saved}."
+            f"Kionga already has {MODEL_NAME} version {body['version']} in this project (HTTP 409), "
+            f"so this one was not registered. {saved}."
         )
-    return response.json().get("id", "")
+    if 400 <= status < 500 and status != 408:
+        raise RuntimeError(f"Kionga did not register the model (HTTP {status}). {saved}.")
+    if not response.is_success:
+        raise _unconfirmed(f"HTTP {status}", artifact_uri)
+    try:
+        answer = response.json()
+    except ValueError:
+        answer = None
+    return str(answer.get("id") or "") if isinstance(answer, dict) else ""
 
 
 @flow(name="training-pipeline")
@@ -245,12 +260,13 @@ def training_pipeline(
         artifact_uri, version = log_to_mlflow(model, metrics, data)
         if run_id and (not artifact_uri or not version):
             raise ValueError(
-                "MLflow did not return a model URI and registered version, so nothing was registered"
+                "MLflow did not return a model URI and registered version, so the model was not sent to "
+                "Kionga. MLflow may still have saved it: check there before running again."
             )
         model_id = register_with_control_plane(project_id, artifact_uri, metrics, version)
         if run_id:
             if not model_id:
-                raise ValueError("The gateway did not return a registered model ID")
+                raise _unconfirmed("the answer had no model ID", artifact_uri)
             step.result(
                 f"Registered {MODEL_NAME} version={version} model_id={model_id} artifact={artifact_uri}"
             )

@@ -2,7 +2,8 @@
 
 The fake gateway below answers like the real one: with sign-in on, every /api/
 request needs the service token before routing happens, so an unknown run is a
-404 only for a caller whose credential was accepted."""
+404 only for a caller whose credential was accepted. Its refusals echo the request's
+Authorization header, as a diagnostic proxy might, so any test that prints one fails."""
 
 from __future__ import annotations
 
@@ -26,7 +27,11 @@ class FakeGateway:
         self.sign_in = sign_in
         self.known_runs = {"run-1"}
         self.outages: list = []  # answered in order before anything else
-        self.refuse_models: int | None = None
+        self.refusal = 401
+        # Called with (path, body) before sign-in; an answer or exception replaces the
+        # gateway's own.
+        self.script = lambda path, body: None
+        self.models_answer: httpx.Response | None = None
         self.requests: list[tuple[str, dict]] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -37,16 +42,35 @@ class FakeGateway:
             if isinstance(outcome, Exception):
                 raise outcome
             return httpx.Response(outcome)
+        scripted = self.script(path, body)
+        if isinstance(scripted, Exception):
+            raise scripted
+        if scripted is not None:
+            return scripted
         if self.sign_in and request.headers.get("Authorization") != f"Bearer {TOKEN}":
-            return httpx.Response(401, json={"error": "Unauthorized", "message": "Sign in to continue."})
+            return self.refused(request.headers.get("Authorization"))
         if path == "/api/v1/models":
-            if self.refuse_models:
-                return httpx.Response(self.refuse_models, json={"message": "no"})
+            if self.models_answer is not None:
+                return self.models_answer
             return httpx.Response(201, json={"id": "mdl-1"})
         run = re.fullmatch(r"/api/v1/pipelines/runs/([^/]+)/(steps|logs)", path)
         if not run or run[1] not in self.known_runs:
             return httpx.Response(404, json={"error": "not_found"})
         return httpx.Response(202 if run[2] == "logs" else 200, json={})
+
+    def refused(self, authorization: str | None = f"Bearer {TOKEN}") -> httpx.Response:
+        return httpx.Response(self.refusal, text=f"refused, you sent {authorization}")
+
+    def refuse_from(self, step: str, status: str) -> None:
+        """Revoke the credential when this transition is reported, and from then on."""
+        revoked = []
+
+        def script(path, body):
+            if (body.get("step"), body.get("status")) == (step, status):
+                revoked.append(True)
+            return self.refused() if revoked else None
+
+        self.script = script
 
     def steps(self) -> list[tuple[str, str]]:
         return [(body["step"], body["status"]) for path, body in self.requests if path.endswith("/steps")]
@@ -153,11 +177,18 @@ def test_container_pipeline_stops_before_the_first_container(install, monkeypatc
 
 
 @pytest.mark.parametrize("sign_in,token", [(True, TOKEN), (False, None)], ids=["accepted", "no-sign-in"])
-def test_a_working_setup_serves_and_trains(install, served, trained, sign_in, token):
+def test_a_working_setup_serves_and_trains(install, served, trained, monkeypatch, sign_in, token):
     gateway = install(sign_in=sign_in, token=token)
+    seen_when_serving = []
+    monkeypatch.setattr(serve_module, "serve", lambda *flows: seen_when_serving.extend(gateway.requests))
     serve_module.main()
-    assert len(served) == 1
+    # The credential was checked, with a request that stores nothing, before serving.
+    assert seen_when_serving == [("/api/v1/pipelines/runs/credential-check/logs", {"entries": []})]
+
+    gateway.requests.clear()
     training.training_pipeline.fn("run-1", "prj-1")
+    assert gateway.requests[0] == ("/api/v1/pipelines/runs/run-1/logs", {"entries": []})
+    assert gateway.requests[1][1]["step"] == "validate-data"
     assert trained == ["train"]
     assert gateway.steps()[-1] == ("register-model", "succeeded")
 
@@ -191,7 +222,7 @@ def test_a_gateway_that_stays_down_does_not_stop_the_runner(install, served, mon
 @pytest.mark.parametrize("status", [401, 403])
 def test_refusal_at_registration_names_the_variable(install, trained, status):
     gateway = install(sign_in=True, token=TOKEN)
-    gateway.refuse_models = status
+    gateway.models_answer = httpx.Response(status, text=f"refused, you sent Bearer {TOKEN}")
     with pytest.raises(RuntimeError, match="KIONGA_TOKEN") as stopped:
         training.training_pipeline.fn("run-1", "prj-1")
     assert not isinstance(stopped.value, httpx.HTTPError) and TOKEN not in str(stopped.value)
@@ -202,10 +233,11 @@ def test_refusal_at_registration_names_the_variable(install, trained, status):
 
 def test_registration_conflict_is_reported_in_plain_words(install, trained):
     gateway = install(sign_in=True, token=TOKEN)
-    gateway.refuse_models = 409
+    gateway.models_answer = httpx.Response(409, json={"error": "conflict"})
     with pytest.raises(RuntimeError, match="HTTP 409"):
         training.training_pipeline.fn("run-1", "prj-1")
-    assert "models:/m-abc" in gateway.requests[-1][1]["message"]
+    message = gateway.requests[-1][1]["message"]
+    assert "already has" in message and "models:/m-abc" in message
 
 
 def test_unanswered_registration_is_not_called_a_registration(install, trained, monkeypatch):
@@ -220,3 +252,27 @@ def test_unanswered_registration_is_not_called_a_registration(install, trained, 
     with pytest.raises(RuntimeError, match="did not confirm"):
         training.training_pipeline.fn("run-1", "prj-1")
     assert gateway.steps()[-1] == ("register-model", "failed")
+
+
+@pytest.mark.parametrize("answer", [
+    *(pytest.param(httpx.Response(status, text="from a proxy"), id=str(status)) for status in (302, 408, 500, 502, 504)),
+    pytest.param(httpx.Response(200, text="<html>hello</html>"), id="200-not-json"),
+    pytest.param(httpx.Response(201, json=["mdl-1"]), id="201-not-an-object"),
+    pytest.param(httpx.Response(201, json={}), id="201-without-id"),
+])
+def test_an_unclear_registration_answer_is_called_unconfirmed(install, trained, answer):
+    gateway = install(sign_in=True, token=TOKEN)
+    gateway.models_answer = answer
+    with pytest.raises(RuntimeError, match="did not confirm"):
+        training.training_pipeline.fn("run-1", "prj-1")
+    path, last = gateway.requests[-1]
+    assert (last["step"], last["status"]) == ("register-model", "failed")
+    assert "Models page" in last["message"] and "models:/m-abc" in last["message"]
+    assert "did not register" not in last["message"] and "not registered" not in last["message"]
+
+
+def test_a_rejected_registration_is_called_a_rejection(install, trained):
+    gateway = install(sign_in=True, token=TOKEN)
+    gateway.models_answer = httpx.Response(422, json={"error": "validation_error"})
+    with pytest.raises(RuntimeError, match="did not register the model .HTTP 422"):
+        training.training_pipeline.fn("run-1", "prj-1")

@@ -101,7 +101,9 @@ lists the names it ignored, without their values.
 
 Match the model ID and project in the registry before deploying.
 A missing artifact or registered version fails the managed run. The runner
-never substitutes a previous version. Log delivery is best effort, so
+never substitutes a previous version. If the answer to the registration is lost
+or replaced by a proxy error, the step fails and says that the registration is not
+confirmed: check the Models page before running again. Log delivery is best effort, so
 missing lines alone cannot establish whether training failed.
 
 ### Step credentials
