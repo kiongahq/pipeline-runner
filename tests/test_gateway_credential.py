@@ -574,10 +574,85 @@ def test_an_accepted_report_clears_the_note_for_the_next_process(install, one_at
     report_module.report_step("run-1", "validate-data", "succeeded")
     [lock] = _outbox_files("lock")
     assert "KIONGA_TOKEN" in lock.read_text()
-    # The saved report still waits, but a later one is accepted.
-    gateway.script = lambda path, body: httpx.Response(503) if body["step"] == "validate-data" else None
+    # The saved report still waits, but the gateway accepts the credential.
+    gateway.requests.clear()
+    gateway.script = lambda path, body: httpx.Response(503) if path.endswith("/steps") else None
     report_module.report_step("run-1", "train-model", "running")
     assert lock.read_text() == "" and _saved() == [("validate-data", "succeeded")]
+    assert gateway.steps() == [("validate-data", "succeeded")]  # nothing overtakes it
+
+
+@pytest.mark.parametrize("kind", ["pread", "pwrite"])
+def test_a_note_that_cannot_be_used_is_no_permission(install, monkeypatch, capsys, kind):
+    """Reading it fails: the refusal may be in it. Clearing it fails: the log says so."""
+    gateway = install(sign_in=True, token=TOKEN)
+    monkeypatch.setattr(report_module, "PROGRESS_DEADLINE_SECONDS", 0)
+    monkeypatch.setattr(report_module, "CREDENTIAL_CHECK_SECONDS", 0)
+    monkeypatch.setattr(report_module, "_terminal_deadline", lambda: 0)
+
+    def broken(*_):
+        raise OSError(5, "Input/output error")
+
+    if kind == "pwrite":
+        monkeypatch.setattr(report_module.os, "pwrite", broken)
+        gateway.script = lambda path, body: gateway.refused()
+        report_module.report_step("run-1", "validate-data", "succeeded")
+        assert "note not updated" in capsys.readouterr().out
+        return
+    _in_another_process('report.report_step("run-1", "validate-data", "succeeded")', 401)
+    monkeypatch.setattr(report_module.os, "pread", broken)
+    gateway.script = lambda path, body: httpx.Response(503)
+    with pytest.raises(report_module.GatewayCredentialError, match="KIONGA_TOKEN.*Input/output error"):
+        report_module.report_step("run-1", "train-model", "running")
+
+
+@pytest.mark.parametrize("reason", ["unreadable", "outage"])
+def test_no_report_overtakes_a_saved_one(install, monkeypatch, reason):
+    """The end of a first attempt that arrives after the start of the second would fail the run."""
+    gateway = install(sign_in=True, token=TOKEN)
+    monkeypatch.setattr(report_module, "CREDENTIAL_CHECK_SECONDS", 0)
+    monkeypatch.setattr(report_module, "_terminal_deadline", lambda: 0)
+    _save_report("train-model", 1)
+    with monkeypatch.context() as broken:
+        if reason == "unreadable":
+            _unreadable(broken, OSError(5, "Input/output error"))
+        else:
+            gateway.script = lambda path, body: httpx.Response(503) if body.get("step") == "train-model" else None
+        report_module.report_step("run-1", "evaluate", "running")
+        report_module.report_step("run-1", "evaluate", "succeeded")
+    assert {step for step, _ in gateway.steps()} <= {"train-model"}
+    gateway.requests.clear()
+    gateway.script = lambda path, body: None
+    report_module.report_step("run-1", "register-model", "running")
+    assert gateway.steps() == [("train-model", "succeeded"), ("evaluate", "succeeded"), ("register-model", "running")]
+    assert _saved() == []
+
+
+def test_a_final_report_waits_for_the_earlier_ones_until_its_deadline(install, monkeypatch):
+    """An outage that ends within the deadline of the last report delays no report beyond it."""
+    gateway = install(sign_in=True, token=TOKEN)
+    monkeypatch.setattr(report_module, "_terminal_deadline", lambda: 60)
+    clock = [0.0]
+    monkeypatch.setattr(report_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(report_module.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    _save_report("train-model", 1)
+    gateway.script = lambda path, body: httpx.Response(503) if clock[0] < 20 else None
+    report_module.report_step("run-1", "evaluate", "succeeded")
+    assert _saved() == [] and gateway.steps()[-2:] == [("train-model", "succeeded"), ("evaluate", "succeeded")]
+    _save_report("train-model", 2)
+    gateway.script = lambda path, body: httpx.Response(503)
+    began = clock[0]
+    report_module.report_step("run-1", "evaluate", "succeeded")
+    assert 40 <= clock[0] - began <= 60 and len(_saved()) == 2
+
+
+def test_without_the_outbox_a_final_report_is_sent_at_once(install, monkeypatch):
+    gateway = install(sign_in=True, token=TOKEN)
+    _save_report("train-model", 1)
+    monkeypatch.setattr(report_module, "_outbox_write", lambda report: None)
+    gateway.script = lambda path, body: httpx.Response(503) if body["step"] == "train-model" else None
+    report_module.report_step("run-1", "evaluate", "succeeded")
+    assert ("evaluate", "succeeded") in gateway.steps()
 
 
 def test_a_run_that_ends_during_a_replay_keeps_its_order(install, monkeypatch):
@@ -677,6 +752,10 @@ def test_a_replay_during_an_outage_ends(install, monkeypatch):
     gateway.script = script
     monkeypatch.setattr(report_module.time, "monotonic", lambda: clock[0])
     assert report_module.replay_outbox()["pending"] == 2 and len(_saved()) == 5
+    # The next passes go on with the others, also when the first ones never get through.
+    for _ in range(2):
+        report_module.replay_outbox()
+    assert [path.split("/")[-2] for path, _ in gateway.requests] == ["run-1", "run-2", "run-3", "run-4", "run-5", "run-1"]
 
 
 def test_reports_of_an_earlier_release_are_sent(install):

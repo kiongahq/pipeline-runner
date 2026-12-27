@@ -21,6 +21,7 @@ def isolated_reporting(monkeypatch, tmp_path):
     monkeypatch.setattr(report_module, "_refusals", report_module._Refusals())
     locks = report_module._RunLocks()
     monkeypatch.setattr(report_module, "_run_locks", locks)
+    monkeypatch.setattr(report_module, "_turns", [])
     yield
     locks.close()
     client.close()

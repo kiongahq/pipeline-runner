@@ -77,12 +77,17 @@ do the later reports of that run. A file that cannot be read at the moment also 
 Only one that is no report is removed.
 Prefect runs each flow in a process of its own. While that process lives, only it sends
 the saved reports of its run: once each before the next report, oldest first. It
-therefore learns of every refusal itself. A lock file per run (`flock`, released by the
+therefore learns of every refusal itself. No report overtakes a saved one, because the
+end of a first attempt that arrives after the start of the second would fail the run. A
+terminal report keeps trying the earlier ones until its own deadline, then waits behind
+them. A `running` report is dropped, and the credential is checked without it. Only a step
+that is sending its own report at that moment is not waited for. A lock file per run (`flock`, released by the
 system when the process ends, even if it is killed) keeps other processes away. The
 serving process sends the reports of ended processes, oldest first, from a background
 thread at startup and every minute, so a run finishes once the gateway is back, without a
 restart. A run whose first report is not taken does not hold back other runs. During an
-outage one pass ends after a minute. It also removes lock files of ended processes and partial files older than an
+outage one pass ends after a minute, and the next one starts with the runs that had no
+turn. It also removes lock files of ended processes and partial files older than an
 hour. If a run cannot be locked, for example on a volume without file locks, its reports
 are sent but not saved, and the log says so.
 `reported_step` brackets a block
@@ -107,7 +112,7 @@ without an error, because that step is over and the next one stops at its own
 The run's process also remembers a refusal: until a report of that run is accepted, no
 step starts on a `running` report that got no answer. The reason is kept in the run's lock
 file as long as a report of the run is saved, so a process that resumes the run knows it
-too. If the outbox cannot be written, only the process that was refused knows.
+too. A note that cannot be read counts as a refusal. If the outbox cannot be written, only the process that was refused knows.
 
 ### `pipelines/redact.py`
 
