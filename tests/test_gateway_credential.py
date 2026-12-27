@@ -539,6 +539,156 @@ def test_reports_of_an_ended_process_are_sent_by_the_next(install, end, ends):
     assert list(report_module._outbox_dir().iterdir()) == []
 
 
+@pytest.mark.parametrize("answers,starts", [
+    ((401,), False),       # refused in its own process
+    ((503, 401), False),   # refused when the serving process sent it
+    ((401, 503), False),   # an outage says nothing about the credential
+    ((401, 200), True),    # accepted since
+    ((503, 503), True),    # never refused
+], ids=str)
+def test_the_next_process_of_a_run_knows_about_a_refusal(install, monkeypatch, answers, starts):
+    """A run can be resumed in a new process, and the gateway can be away by then."""
+    gateway = install(sign_in=True, token=TOKEN)
+    first, *replays = answers
+    _in_another_process('report.report_step("run-1", "validate-data", "succeeded")', first)
+    for status in replays:
+        assert _in_another_process(REPLAY, status) == ["validate-data succeeded"]
+    gateway.script = lambda path, body: httpx.Response(503)
+    monkeypatch.setattr(report_module, "PROGRESS_DEADLINE_SECONDS", 0)
+    if starts:
+        report_module.report_step("run-1", "train-model", "running")
+    else:
+        with pytest.raises(report_module.GatewayCredentialError, match="KIONGA_TOKEN"):
+            report_module.report_step("run-1", "train-model", "running")
+    assert all(TOKEN not in path.read_text() for path in _outbox_files("lock"))
+    # Once everything is accepted nothing is left behind.
+    report_module._run_locks.close()
+    gateway.script = lambda path, body: None
+    report_module.replay_outbox()
+    assert list(report_module._outbox_dir().iterdir()) == []
+
+
+def test_an_accepted_report_clears_the_note_for_the_next_process(install, one_attempt, monkeypatch):
+    gateway = install(sign_in=True, token=TOKEN)
+    gateway.script = lambda path, body: gateway.refused()
+    report_module.report_step("run-1", "validate-data", "succeeded")
+    [lock] = _outbox_files("lock")
+    assert "KIONGA_TOKEN" in lock.read_text()
+    # The saved report still waits, but a later one is accepted.
+    gateway.script = lambda path, body: httpx.Response(503) if body["step"] == "validate-data" else None
+    report_module.report_step("run-1", "train-model", "running")
+    assert lock.read_text() == "" and _saved() == [("validate-data", "succeeded")]
+
+
+def test_a_run_that_ends_during_a_replay_keeps_its_order(install, monkeypatch):
+    """The first report was skipped because the run went on. The second must not overtake it."""
+    gateway = install(sign_in=True, token=TOKEN)
+    for seq, step in enumerate(("validate-data", "train-model"), 1):
+        _save_report(step, seq)
+    [lock] = _outbox_files("lock")
+    report_module._run_locks.close()
+    run, real = report_module._RunLocks(), report_module._RunLocks.borrow
+    assert run.hold(lock, 0)
+
+    @report_module.contextmanager
+    def borrow(self, path):
+        with real(self, path) as free:
+            yield free
+        run.close()  # the flow ends here
+
+    monkeypatch.setattr(report_module._RunLocks, "borrow", borrow)
+    report_module.replay_outbox()
+    assert gateway.steps() == []
+    report_module.replay_outbox()
+    assert gateway.steps() == [("validate-data", "succeeded"), ("train-model", "succeeded")]
+
+
+def _unreadable(monkeypatch, error: Exception):
+    real = Path.read_text
+
+    def read_text(self, *args, **kwargs):
+        if self.suffix == ".json":
+            raise error
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+
+
+@pytest.mark.parametrize("send", ["replay", "next step"])
+def test_a_report_that_cannot_be_read_now_is_kept(install, monkeypatch, capsys, send):
+    gateway = install(sign_in=True, token=TOKEN)
+    _save_report("validate-data", 1)
+    with monkeypatch.context() as broken:
+        _unreadable(broken, OSError(5, "Input/output error"))
+        if send == "replay":
+            report_module.replay_outbox()
+        else:
+            report_module.report_step("run-1", "train-model", "running")
+    assert "Input/output error" in capsys.readouterr().out
+    assert _saved() == [("validate-data", "succeeded")]
+    report_module.replay_outbox()
+    assert ("validate-data", "succeeded") in gateway.steps() and _saved() == []
+
+
+def test_only_the_owner_of_a_run_removes_a_damaged_report(install):
+    install(sign_in=True, token=TOKEN)
+    _save_report("validate-data", 1)
+    [saved] = _outbox_files("json")
+    saved.write_text("{")
+    assert _in_another_process(REPLAY) == [] and saved.exists()
+    report_module.replay_outbox()
+    assert not saved.exists()
+
+
+@pytest.mark.parametrize("status", [401, 503])
+def test_one_waiting_run_does_not_hold_back_the_others(install, status):
+    gateway = install(sign_in=True, token=TOKEN)
+    for seq, run in enumerate(("run-1", "run-1", "run-2"), 1):
+        report_module._outbox_write({
+            "run_id": run, "payload": {"step": f"step-{seq}", "status": "succeeded", "message": ""},
+            "idempotency_key": report_module.report_key(run, f"step-{seq}", 0, "succeeded"), "seq": seq,
+        })
+    tried = []
+
+    def script(path, body):
+        tried.append(body["step"])
+        return httpx.Response(status if "/run-1/" in path else 200)
+
+    gateway.script = script
+    assert report_module.replay_outbox() == {"delivered": 1, "rejected": 0, "pending": 1}
+    assert tried == ["step-1", "step-3"]
+    assert _saved() == [("step-1", "succeeded"), ("step-2", "succeeded")]
+
+
+def test_a_replay_during_an_outage_ends(install, monkeypatch):
+    """Each run is tried on its own, so many waiting runs could take a long time."""
+    gateway = install(sign_in=True, token=TOKEN)
+    for seq in range(1, 6):
+        report_module._outbox_write({
+            "run_id": f"run-{seq}", "payload": {"step": "train", "status": "succeeded", "message": ""},
+            "idempotency_key": report_module.report_key(f"run-{seq}", "train", 0, "succeeded"), "seq": seq,
+        })
+    clock = [0.0]
+
+    def script(path, body):
+        clock[0] += report_module.OUTBOX_REPLAY_INTERVAL_SECONDS / 2 + 1
+        return httpx.Response(503)
+
+    gateway.script = script
+    monkeypatch.setattr(report_module.time, "monotonic", lambda: clock[0])
+    assert report_module.replay_outbox()["pending"] == 2 and len(_saved()) == 5
+
+
+def test_reports_of_an_earlier_release_are_sent(install):
+    """Their file name does not say which run they belong to."""
+    gateway = install(sign_in=True, token=TOKEN)
+    _save_report("validate-data", 1)
+    [saved] = _outbox_files("json")
+    saved.rename(saved.with_name(f"{saved.name[:21]}{saved.name[58:]}"))
+    report_module.replay_outbox()
+    assert gateway.steps() == [("validate-data", "succeeded")] and _outbox_files("json") == []
+
+
 def test_a_run_id_never_leaves_the_outbox(install, one_attempt):
     gateway = install(sign_in=True, token=TOKEN)
     gateway.script = lambda path, body: gateway.refused()
@@ -558,10 +708,7 @@ def test_only_one_process_sends_the_reports_of_a_run(install):
     install(sign_in=True, token=TOKEN)
     _save_report("train-model", 1)
     assert _in_another_process(REPLAY) == []
-    with report_module._run_locks._lock:  # what the end of this process does
-        for descriptor in report_module._run_locks._held.values():
-            os.close(descriptor)
-        report_module._run_locks._held.clear()
+    report_module._run_locks.close()
     assert _in_another_process(REPLAY) == ["train-model succeeded"]
     assert _in_another_process(REPLAY) == []
 

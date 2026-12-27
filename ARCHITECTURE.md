@@ -72,15 +72,17 @@ exponential backoff and full jitter, up to 15 seconds for `running` and
 other 4xx answers are not retried. Terminal reports are written to the outbox
 (`KIONGA_PIPELINE_REPORT_OUTBOX`, default `~/.kionga/report-outbox`, files mode
 0600, no credentials) before sending and removed once the gateway accepts or rejects
-them. 401 and 403 are neither: the report stays, and replay stops at it until the
-credential is accepted.
+them. 401 and 403 are neither: the report stays until the credential is accepted, and so
+do the later reports of that run. A file that cannot be read at the moment also stays.
+Only one that is no report is removed.
 Prefect runs each flow in a process of its own. While that process lives, only it sends
 the saved reports of its run: once each before the next report, oldest first. It
 therefore learns of every refusal itself. A lock file per run (`flock`, released by the
 system when the process ends, even if it is killed) keeps other processes away. The
 serving process sends the reports of ended processes, oldest first, from a background
 thread at startup and every minute, so a run finishes once the gateway is back, without a
-restart. It also removes lock files of ended processes and partial files older than an
+restart. A run whose first report is not taken does not hold back other runs. During an
+outage one pass ends after a minute. It also removes lock files of ended processes and partial files older than an
 hour. If a run cannot be locked, for example on a volume without file locks, its reports
 are sent but not saved, and the log says so.
 `reported_step` brackets a block
@@ -103,7 +105,9 @@ without an error, because that step is over and the next one stops at its own
 `running` report.
 
 The run's process also remembers a refusal: until a report of that run is accepted, no
-step starts on a `running` report that got no answer.
+step starts on a `running` report that got no answer. The reason is kept in the run's lock
+file as long as a report of the run is saved, so a process that resumes the run knows it
+too. If the outbox cannot be written, only the process that was refused knows.
 
 ### `pipelines/redact.py`
 
