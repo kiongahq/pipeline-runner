@@ -292,9 +292,10 @@ class _RunLocks:
 
 
 _run_locks = _RunLocks()
-# Saved reports that a step of this process is sending itself. A report is in here from
-# before its file exists until after the file is gone, so nobody else sends it too.
-_sending: set[Path] = set()
+# Saved reports that a step of this process is sending itself, with the turn of each. A
+# report is in here from before its file exists until after the file is gone, so nobody else
+# sends it too. An interrupt can leave one behind: it counts only while its turn is not over.
+_sending: dict[Path, _Turn] = {}
 # Held by the thread that sends other steps' saved reports.
 _saved_lock = threading.Lock()
 # The runs that a replay tries, in this order. The ones it tried go to the end.
@@ -334,14 +335,20 @@ def _leave_note(run_id: str) -> None:
 
 
 @contextmanager
-def _sends(path: Path | None):
-    """This thread alone sends the report that has, or will have, this file."""
+def _sends(path: Path | None, turn: _Turn):
+    """During its turn this thread alone sends the report that has, or will have, this file."""
     if path is not None:
-        _sending.add(path)
+        _sending[path] = turn
     try:
         yield
     finally:
-        _sending.discard(path)
+        _sending.pop(path, None)
+
+
+def _is_sent(path: Path) -> bool:
+    """A step of this process is sending this saved report itself, right now."""
+    turn = _sending.get(path)
+    return turn is not None and not turn.over
 
 
 def _saved_path(report: dict[str, Any]) -> Path | None:
@@ -575,7 +582,7 @@ def report_step(run_id: str, step: str, status: str, message: str = "", **facts)
         try:
             first = _step_turns.join(turn, run_id, step, end)
             report["seq"] = turn.seq
-            with _sends(_saved_path(report) if terminal else None):
+            with _sends(_saved_path(report) if terminal else None, turn):
                 _send_report(gateway, report, terminal, end, not first)
         finally:
             _step_turns.leave(turn, run_id, step)
@@ -706,7 +713,7 @@ def _send_saved_of(gateway: str, report: dict[str, Any], end: float, until: floa
     try:
         tried = False
         for path in sorted(directory.glob(f"*-{_run_name(run_id)}-*.json")):
-            if path in _sending or path.name >= f"{report['seq']:020d}":
+            if _is_sent(path) or path.name >= f"{report['seq']:020d}":
                 continue
             if tried and time.monotonic() >= end:
                 return "pending"
@@ -752,7 +759,7 @@ def replay_outbox(deadline: float = 0) -> dict[str, int]:
             outcome = ""
             try:
                 with _run_locks.borrow(directory / f"{run}.lock") as free, _saved_lock:
-                    if free and path not in _sending and (report := _read_saved(path)):
+                    if free and not _is_sent(path) and (report := _read_saved(path)):
                         outcome = _send_saved(gateway, path, report, deadline)
             except OSError as error:
                 print(f"step report kept for later ({path.name}): {error.strerror or type(error).__name__}")

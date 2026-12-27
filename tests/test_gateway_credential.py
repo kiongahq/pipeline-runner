@@ -815,9 +815,10 @@ def test_an_attempt_that_ends_during_a_scan_is_not_overtaken(install, sender, fo
         }, 0)
 
     turn = _turn("run-1", "evaluate")
-    seq = turn.__enter__().seq
+    first_turn = turn.__enter__()
+    seq = first_turn.seq
     first = save("evaluate", seq, 1)
-    report_module._sending.add(first)
+    report_module._sending[first] = first_turn
     save("train-model", report_module._sequence.next("run-1"), 1)
     save("evaluate", report_module._sequence.next("run-1"), 2)
     if found == "not saved yet":
@@ -826,7 +827,7 @@ def test_an_attempt_that_ends_during_a_scan_is_not_overtaken(install, sender, fo
     def give_up(path, body):
         if body.get("step") == "train-model" and _waiting():
             save("evaluate", seq, 1)
-            report_module._sending.discard(first)
+            report_module._sending.pop(first)
             turn.__exit__(None, None, None)
 
     gateway.script = give_up
@@ -839,16 +840,22 @@ def test_an_attempt_that_ends_during_a_scan_is_not_overtaken(install, sender, fo
     assert _attempts(gateway) == [1, 2] and _saved() == []
 
 
-def test_an_interrupt_at_any_line_changes_no_other_turn(install, monkeypatch):
+@pytest.mark.parametrize("status", ["running", "succeeded"])
+def test_an_interrupt_at_any_line_changes_no_other_turn(install, monkeypatch, status):
     """Ctrl-C can come between any two lines, and a future can keep its traceback, with every
     local value of the calls. The turn of the interrupted report ends all the same, and an
-    earlier one of the step keeps its own."""
+    earlier one of the step keeps its own. A report that was saved goes out before a later one."""
     gateway = install(sign_in=True, token=TOKEN)
     monkeypatch.setattr(report_module, "PROGRESS_DEADLINE_SECONDS", 0)
     # Their own lock: stopped where it lets go of a lock, the thread of this test keeps it.
     turns, kept = report_module._StepTurns(), []
     monkeypatch.setattr(report_module, "_step_turns", turns)
-    followed = {"report_step", "join", "leave", "_earlier", "<lambda>", "<genexpr>", "<listcomp>"}
+    followed = {"report_step", "join", "leave", "_earlier", "_sends", "<lambda>", "<genexpr>", "<listcomp>"}
+
+    def give_up(_, report, terminal, *__):
+        """Leave a terminal report in the outbox, as during an outage."""
+        if terminal:
+            report_module._outbox_write(report, 0)
 
     def interrupted_at(line):
         """Report a step and stop at that line, counted as they run. The lines that ran."""
@@ -866,7 +873,7 @@ def test_an_interrupt_at_any_line_changes_no_other_turn(install, monkeypatch):
         before = sys.gettrace()
         sys.settrace(trace)
         try:
-            report_module.report_step("run-1", "evaluate", "running")
+            report_module.report_step("run-1", "evaluate", status, attempt=1)
         except KeyboardInterrupt as error:
             kept.append(error)
         finally:
@@ -874,7 +881,8 @@ def test_an_interrupt_at_any_line_changes_no_other_turn(install, monkeypatch):
         return len(ran)
 
     with monkeypatch.context() as only, _turn("run-1", "evaluate") as first:
-        only.setattr(report_module, "_send_report", lambda *_: None)
+        only.setattr(report_module, "_send_report", give_up)
+        only.setattr(report_module, "_terminal_deadline", lambda: 0)
         lines = interrupted_at(0)
         for line in range(1, lines + 1):
             interrupted_at(line)
@@ -883,10 +891,14 @@ def test_an_interrupt_at_any_line_changes_no_other_turn(install, monkeypatch):
             first.over = True
             assert not turns.waits("run-1", "evaluate", later), f"line {line}: the interrupted report kept its turn"
             first.over = False
+            held = [path.name for path in list(report_module._sending) if report_module._is_sent(path)]
+            assert not held, f"line {line}: the interrupted report still counts as being sent"
         assert len(kept) == lines > 30, "every line was tried"
     assert not turns.waits("run-1", "evaluate", report_module._sequence.next("run-1"))
-    report_module.report_step("run-1", "evaluate", "running", attempt=2)
-    assert _attempts(gateway) == [2]
+    saved = len(_saved())
+    assert bool(saved) == (status == "succeeded")
+    report_module.report_step("run-1", "evaluate", status, attempt=2)
+    assert _attempts(gateway) == [1] * saved + [2] and _saved() == []
     assert not turns._active, "the next report tidies up"
 
 
