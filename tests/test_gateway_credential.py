@@ -354,7 +354,7 @@ def _save_report(step: str, seq: int) -> None:
     report_module._outbox_write({
         "run_id": "run-1", "payload": {"step": step, "status": "succeeded", "message": ""},
         "idempotency_key": report_module.report_key("run-1", step, 0, "succeeded"), "seq": seq,
-    })
+    }, 0)
 
 
 @pytest.mark.parametrize("status", [401, 403])
@@ -672,31 +672,103 @@ def test_a_long_backlog_does_not_stretch_the_deadline(install, monkeypatch, stat
     assert (("evaluate", status) in _saved()) == (status == "succeeded")
 
 
-@pytest.mark.parametrize("status", ["running", "succeeded"])
-def test_a_step_does_not_wait_for_another_steps_backlog_beyond_its_deadline(install, monkeypatch, status):
-    gateway = install(sign_in=True, token=TOKEN)
-    monkeypatch.setattr(report_module, "PROGRESS_DEADLINE_SECONDS", 0.2)
-    monkeypatch.setattr(report_module, "_terminal_deadline", lambda: 0.2)
-    _save_report("train-model", 1)
+def _report_elsewhere(monkeypatch, status: str, deadline: float = 0.2) -> threading.Thread:
+    """evaluate reports in a thread of its own, which has a moment more than its deadline."""
+    monkeypatch.setattr(report_module, "PROGRESS_DEADLINE_SECONDS", deadline)
+    monkeypatch.setattr(report_module, "_terminal_deadline", lambda: deadline)
     step = threading.Thread(target=report_module.report_step, args=("run-1", "evaluate", status), daemon=True)
-    with report_module._saved_lock:  # another step sends the saved reports
-        step.start()
-        step.join(10)
+    step.start()
+    step.join(deadline + 2)
+    return step
+
+
+@pytest.mark.parametrize("held", ["another step's backlog", "an earlier report of the step"])
+@pytest.mark.parametrize("status", ["running", "succeeded"])
+def test_a_wait_for_another_thread_ends_with_the_deadline(install, monkeypatch, status, held):
+    gateway = install(sign_in=True, token=TOKEN)
+    _save_report("train-model", 1)
+    backlog = held == "another step's backlog"
+    with report_module._saved_lock if backlog else report_module._step_lock("run-1", "evaluate"):
+        step = _report_elsewhere(monkeypatch, status)
         waited_too_long = step.is_alive()
     step.join(10)
     assert not waited_too_long
     assert gateway.steps() == []
-    assert _saved() == [("train-model", "succeeded")] + [("evaluate", "succeeded")] * (status == "succeeded")
+    left = [("train-model", "succeeded")] + [("evaluate", "succeeded")] * (status == "succeeded")
+    assert _saved() == left
+    report_module.report_step("run-1", "register-model", "running")
+    assert gateway.steps() == [*left, ("register-model", "running")]
+
+
+@pytest.mark.parametrize("status", ["running", "succeeded"])
+def test_a_step_never_waits_for_the_reports_of_other_steps(install, monkeypatch, status):
+    """More steps are in the middle of a report than there could be shared locks for."""
+    gateway = install(sign_in=True, token=TOKEN)
+    others = {report_module._step_lock("run-1", f"node-{number}") for number in range(500)}
+    others |= {report_module._step_lock(f"run-{number}", "evaluate") for number in range(2, 500)}
+    for lock in others:
+        lock.acquire()
+    step = _report_elsewhere(monkeypatch, status)
+    waited = step.is_alive()
+    for lock in others:
+        lock.release()
+    step.join(10)
+    assert not waited
+    assert gateway.steps() == [("evaluate", status)] and _saved() == []
+
+
+def test_no_step_lock_is_kept_after_its_reports(install):
+    install(sign_in=True, token=TOKEN)
+    report_module.report_step("run-1", "evaluate", "running")
+    report_module.report_step("run-1", "evaluate", "succeeded")
+    assert ("run-1", "evaluate") not in report_module._step_locks
+
+
+def test_a_saved_report_waits_while_its_step_sends_an_earlier_one(install, monkeypatch):
+    """Two attempts of one step end: the second is saved while the first is on its way."""
+    gateway = install(sign_in=True, token=TOKEN)
+    _save_report("train-model", 2)
+    with report_module._step_lock("run-1", "train-model"):
+        assert not _report_elsewhere(monkeypatch, "running").is_alive()
+        sent = []
+
+        def replay():
+            sent.append(report_module.replay_outbox())
+
+        serving = threading.Thread(target=replay, daemon=True)
+        serving.start()
+        serving.join(10)
+    assert sent == [{"delivered": 0, "rejected": 0, "pending": 1}]
+    assert gateway.steps() == [] and _saved() == [("train-model", "succeeded")]
+
+
+@pytest.mark.parametrize(("status", "answer"), [("running", 200), ("running", 401), ("succeeded", 200)])
+def test_a_report_waits_once_for_a_run_that_another_process_holds(install, monkeypatch, status, answer):
+    gateway = install(sign_in=True, token=TOKEN)
+    monkeypatch.setattr(report_module, "PROGRESS_DEADLINE_SECONDS", 1)
+    monkeypatch.setattr(report_module, "_terminal_deadline", lambda: 1)
+    clock = [0.0]
+    monkeypatch.setattr(report_module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(report_module.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    _save_report("train-model", 1)
+    report_module._run_locks.close()
+    monkeypatch.setattr(report_module._RunLocks, "_open", staticmethod(lambda path: None))
+    if answer == 401:
+        gateway.script = lambda path, body: gateway.refused()
+        with pytest.raises(report_module.GatewayCredentialError, match="KIONGA_TOKEN"):
+            report_module.report_step("run-1", "evaluate", status)
+    else:
+        report_module.report_step("run-1", "evaluate", status)
+    assert report_module.RUN_LOCK_SECONDS <= clock[0] <= report_module.RUN_LOCK_SECONDS + 1
+    assert gateway.steps() == [("evaluate", "succeeded")] * (status == "succeeded")
+    assert _saved() == [("train-model", "succeeded")]
 
 
 @pytest.mark.parametrize("moment", ["saved", "delivered"])
 def test_a_parallel_step_does_not_send_the_same_report_too(install, monkeypatch, moment):
     """The other step reports just after the file is there, or just before it is removed."""
     gateway = install(sign_in=True, token=TOKEN)
-    mine = report_module._step_lock("run-1", "train-model")
-    other = next(name for name in map("node-{}".format, range(1000))
-                 if report_module._step_lock("run-1", name) is not mine)
-    reported = []
+    other, reported = "evaluate", []
 
     def report_other():
         if not reported:
@@ -708,8 +780,8 @@ def test_a_parallel_step_does_not_send_the_same_report_too(install, monkeypatch,
 
     write, unlink = report_module._outbox_write, Path.unlink
 
-    def outbox_write(report):
-        path = write(report)
+    def outbox_write(report, until):
+        path = write(report, until)
         if moment == "saved":
             report_other()
         return path
@@ -763,7 +835,7 @@ def test_a_refusal_note_that_cannot_be_cleared_needs_an_accepted_report(install,
 def test_without_the_outbox_a_final_report_is_sent_at_once(install, monkeypatch):
     gateway = install(sign_in=True, token=TOKEN)
     _save_report("train-model", 1)
-    monkeypatch.setattr(report_module, "_outbox_write", lambda report: None)
+    monkeypatch.setattr(report_module, "_outbox_write", lambda report, until: None)
     gateway.script = lambda path, body: httpx.Response(503) if body["step"] == "train-model" else None
     report_module.report_step("run-1", "evaluate", "succeeded")
     assert ("evaluate", "succeeded") in gateway.steps()
@@ -836,7 +908,7 @@ def test_one_waiting_run_does_not_hold_back_the_others(install, status):
         report_module._outbox_write({
             "run_id": run, "payload": {"step": f"step-{seq}", "status": "succeeded", "message": ""},
             "idempotency_key": report_module.report_key(run, f"step-{seq}", 0, "succeeded"), "seq": seq,
-        })
+        }, 0)
     tried = []
 
     def script(path, body):
@@ -856,7 +928,7 @@ def test_a_replay_during_an_outage_ends(install, monkeypatch):
         report_module._outbox_write({
             "run_id": f"run-{seq}", "payload": {"step": "train", "status": "succeeded", "message": ""},
             "idempotency_key": report_module.report_key(f"run-{seq}", "train", 0, "succeeded"), "seq": seq,
-        })
+        }, 0)
     clock = [0.0]
 
     def script(path, body):

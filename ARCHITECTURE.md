@@ -81,11 +81,13 @@ therefore learns of every refusal itself. No report overtakes a saved one, becau
 end of a first attempt that arrives after the start of the second would fail the run. A
 terminal report is saved first and keeps trying the earlier ones until its own deadline,
 then waits behind them. A `running` report is dropped, and the credential is checked
-without it. The earlier reports count towards the deadline of the step that sends them, and so
-does the wait while another step sends them, so a long backlog delays no step beyond its
-deadline by more than the request under way and one last one. Only a step that is sending its
-own report at that moment is not waited for, and no other step sends that report as well. A lock file per run (`flock`, released by the
-system when the process ends, even if it is killed) keeps other processes away. The
+without it. The earlier reports count towards the deadline of the step that sends them, and
+so does every wait for another thread. A step passes its deadline by no more than the
+request under way, one last one, and one wait of 30 seconds for a run that another process
+holds. Steps report in parallel: each has a lock of its own. Only a step that is sending its
+own report at that moment is not waited for, and no other step sends that report as well,
+or a later one of the same step. A lock file per run (`flock`, released by the system when
+the process ends, even if it is killed) keeps other processes away. The
 serving process sends the reports of ended processes, oldest first, from a background
 thread at startup and every minute, so a run finishes once the gateway is back, without a
 restart. A run whose first report is not taken does not hold back other runs. During an

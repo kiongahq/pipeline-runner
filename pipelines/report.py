@@ -40,6 +40,7 @@ import threading
 import time
 import traceback
 import uuid
+import weakref
 from collections import OrderedDict
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
@@ -111,12 +112,18 @@ class _Sequence:
 
 
 _sequence = _Sequence()
-# Striped locks serialise the transitions of one step without a lock per step.
-_step_locks = tuple(threading.Lock() for _ in range(64))
+# One lock for each step that reports now, so its transitions go one at a time and no
+# step waits for another one. A lock is gone once nobody uses it.
+_step_locks: weakref.WeakValueDictionary[tuple[str, str], threading.RLock] = weakref.WeakValueDictionary()
+_step_locks_guard = threading.Lock()
 
 
-def _step_lock(run_id: str, step: str) -> threading.Lock:
-    return _step_locks[hash((run_id, step)) % len(_step_locks)]
+def _step_lock(run_id: str, step: str) -> threading.RLock:
+    with _step_locks_guard:
+        lock = _step_locks.get((run_id, step))
+        if lock is None:
+            lock = _step_locks[run_id, step] = threading.RLock()
+        return lock
 
 
 def report_key(run_id: str, step: str, attempt: Any, status: str) -> str:
@@ -209,9 +216,8 @@ class _RunLocks:
             while self._held:
                 os.close(self._held.popitem()[1])
 
-    def hold(self, path: Path, wait: float) -> bool:
-        """Lock a run for the rest of this process."""
-        end = time.monotonic() + wait
+    def hold(self, path: Path, until: float) -> bool:
+        """Lock a run for the rest of this process. It tries once, and again until then."""
         while True:
             with self._lock:
                 self._borrowed.discard(path)
@@ -219,7 +225,7 @@ class _RunLocks:
                     self._held[path] = descriptor
                 if path in self._held:
                     return True
-            if time.monotonic() >= end:
+            if time.monotonic() >= until:
                 return False
             time.sleep(0.05)
 
@@ -261,10 +267,10 @@ def _lock_path(directory: Path, run_id: str) -> Path:
     return directory / f"{_run_name(run_id)}.lock"
 
 
-def _hold_run(directory: Path, run_id: str) -> bool:
+def _hold_run(directory: Path, run_id: str, until: float) -> bool:
     """Lock a run for this process, and learn what the process before it was told."""
     path = _lock_path(directory, run_id)
-    if not _run_locks.hold(path, RUN_LOCK_SECONDS):
+    if not _run_locks.hold(path, until):
         return False
     if _refusals.get(run_id) is None and (note := _run_locks.note(path)):
         _refusals.add(run_id, GatewayCredentialError(note))
@@ -306,8 +312,9 @@ def _saved_path(report: dict[str, Any]) -> Path | None:
     return directory / f"{report['seq']:020d}-{_run_name(report['run_id'])}-{report['idempotency_key']}.json"
 
 
-def _outbox_write(report: dict[str, Any]) -> Path | None:
-    """Save one report, whole or not at all, in a file only this user can read."""
+def _outbox_write(report: dict[str, Any], until: float) -> Path | None:
+    """Save one report, whole or not at all, in a file only this user can read. While
+    another process has the run it waits until then."""
     path = _saved_path(report)
     if path is None:
         return None
@@ -315,7 +322,7 @@ def _outbox_write(report: dict[str, Any]) -> Path | None:
     temporary = path.with_suffix(f".{os.getpid()}-{threading.get_ident()}.tmp")
     try:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        if not _hold_run(directory, report["run_id"]):
+        if not _hold_run(directory, report["run_id"], until):
             print(f"step report outbox unavailable ({directory}): another process sends the reports of this run")
             return None
         try:
@@ -511,7 +518,7 @@ def report_step(run_id: str, step: str, status: str, message: str = "", **facts)
 
     All of it, the earlier reports included, shares one deadline. What may pass it is a
     request that has begun, one last request (this report, or the credential check), and
-    the wait for a run that another process holds."""
+    one wait of RUN_LOCK_SECONDS for a run that another process holds."""
     gateway = os.environ.get("KIONGA_URL")
     if not gateway or not run_id:
         return
@@ -524,23 +531,31 @@ def report_step(run_id: str, step: str, status: str, message: str = "", **facts)
         "payload": payload,
         "idempotency_key": report_key(run_id, step, facts.get("attempt"), status),
     }
-    with _step_lock(run_id, step):
+    lock = _step_lock(run_id, step)
+    mine = lock.acquire(timeout=max(0.0, end - time.monotonic()))
+    try:
         report["seq"] = _sequence.next(run_id)
         with _sends(_saved_path(report) if terminal else None):
-            _send_report(gateway, report, terminal, end)
+            _send_report(gateway, report, terminal, end, not mine)
+    finally:
+        if mine:
+            lock.release()
 
 
-def _send_report(gateway: str, report: dict[str, Any], terminal: bool, end: float) -> None:
+def _send_report(gateway: str, report: dict[str, Any], terminal: bool, end: float, behind: bool) -> None:
     """Send one report of report_step before end. A terminal one is saved first, so it
-    outlives this process while the earlier ones are sent."""
+    outlives this process while the earlier ones are sent. Behind an earlier report of its
+    own step, which another thread is still sending, it is only saved."""
+    # One wait for a run that another process holds, however often the run is needed.
+    until = time.monotonic() + RUN_LOCK_SECONDS
     run_id, payload = report["run_id"], report["payload"]
     step, status = payload["step"], payload["status"]
-    path = _outbox_write(report) if terminal else None
+    path = _outbox_write(report, until) if terminal else None
     try:
         if path is not None:
-            outcome = _deliver_after(gateway, report, end)
+            outcome = _kept(report) if behind else _deliver_after(gateway, report, end, until)
         else:
-            older = _send_saved_of(gateway, run_id, end)
+            older = "pending" if behind else _send_saved_of(gateway, run_id, end, until)
             if older == "refused" and not terminal:
                 outcome = "pending"  # the refusal is known and stops the step below
             elif older and not terminal:
@@ -567,33 +582,45 @@ def _send_report(gateway: str, report: dict[str, Any], terminal: bool, end: floa
             "payload": {**payload, "status": "failed", "message": f"Not started. {refusal}"},
             "idempotency_key": report_key(run_id, step, payload.get("attempt"), "failed"),
             "seq": _sequence.next(run_id),
-        })
+        }, until)
         _leave_note(run_id)
         raise refusal
 
 
-def _deliver_after(gateway: str, report: dict[str, Any], end: float) -> str:
+def _kept(report: dict[str, Any]) -> str:
+    print(f"step report kept behind an earlier one ({report['payload']['step']} -> {report['payload']['status']})")
+    return "pending"
+
+
+def _deliver_after(gateway: str, report: dict[str, Any], end: float, until: float) -> str:
     """Send a saved terminal report once no earlier one of its run waits."""
     delay = BACKOFF_BASE_SECONDS
-    while (older := _send_saved_of(gateway, report["run_id"], end)) == "pending" and time.monotonic() + delay < end:
+    while (
+        older := _send_saved_of(gateway, report["run_id"], end, until)
+    ) == "pending" and time.monotonic() + delay < end:
         time.sleep(delay)
         delay = min(BACKOFF_CAP_SECONDS, 2 * delay)
     if not older:
         return _deliver(gateway, report, max(0.0, end - time.monotonic()))
     if older == "refused" and (refusal := _refusals.get(report["run_id"])):
         raise refusal
-    print(f"step report kept behind an earlier one ({report['payload']['step']} -> {report['payload']['status']})")
-    return "pending"
+    return _kept(report)
 
 
 def _send_saved(gateway: str, path: Path, report: dict[str, Any], deadline: float) -> str:
-    """Send one saved report. Returns what _deliver does, or "refused"."""
+    """Send one saved report. Returns what _deliver does, or "refused". While its step is
+    sending an earlier report, this one is "pending", so it cannot overtake that one."""
+    lock = _step_lock(report["run_id"], report["payload"]["step"])
+    if not lock.acquire(blocking=False):
+        return "pending"
     try:
         outcome = _deliver(gateway, report, deadline)
     except GatewayCredentialError as refusal:
         print(f"step reports kept for later: {refusal}")
         _refused(report["run_id"], refusal)
         return "refused"
+    finally:
+        lock.release()
     if outcome == "delivered":
         _refused(report["run_id"], None)
     if outcome != "pending":
@@ -616,11 +643,12 @@ def _read_saved(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _send_saved_of(gateway: str, run_id: str, end: float) -> str:
+def _send_saved_of(gateway: str, run_id: str, end: float, until: float) -> str:
     """Try each saved report of this run once, oldest first, before its next one. The
     first that stays holds back the rest. Returns why it stays, "pending", "refused" or
     "unavailable" for a file that cannot be used now, or nothing when none is left.
-    After end it starts no further one, and those left are "pending" too."""
+    After end it starts no further one, and those left are "pending" too. It waits until
+    then for a run that another process holds."""
     directory = _outbox_dir()
     if directory is None or not directory.is_dir():
         return ""
@@ -633,7 +661,7 @@ def _send_saved_of(gateway: str, run_id: str, end: float) -> str:
                 continue
             if tried and time.monotonic() >= end:
                 return "pending"
-            if not _hold_run(directory, run_id):
+            if not _hold_run(directory, run_id, until):
                 return "unavailable"
             report, tried = _read_saved(path), True
             if report and (outcome := _send_saved(gateway, path, report, 0)) in ("pending", "refused"):
