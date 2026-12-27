@@ -33,6 +33,9 @@ RUNNER_SECRET_NAMES = (
     "AWS_SESSION_TOKEN",
 )
 
+# The runner's own sign-in values, masked whatever their length.
+RUNNER_TOKEN_NAMES = ("KIONGA_TOKEN", "KIONGA_INTERNAL_TOKEN")
+
 
 def is_secret_name(name: str) -> bool:
     return bool(SECRET_NAME_PATTERN.search(name))
@@ -50,14 +53,16 @@ def secret_values(environment: Mapping[str, str]) -> list[str]:
 class Redactor:
     """Replaces every occurrence of a known secret value with `***`.
 
-    Values shorter than MIN_SECRET_LENGTH are ignored. `redact(text,
+    Values shorter than MIN_SECRET_LENGTH are ignored, except those in `always`.
+    `redact(text,
     partial_end=True)` also masks a trailing fragment that starts a secret, for
     text cut at a length cap, and `partial_start=True` masks a leading fragment
     that ends one, for a tail cut from the front.
     """
 
-    def __init__(self, values: Iterable[str] = ()):
-        unique = {str(value) for value in values if value and len(str(value)) >= MIN_SECRET_LENGTH}
+    def __init__(self, values: Iterable[str] = (), always: Iterable[str] = ()):
+        self.always = frozenset(str(value) for value in always if value)
+        unique = {str(value) for value in values if value and len(str(value)) >= MIN_SECRET_LENGTH} | self.always
         # Longest first, so a secret that contains another is masked whole.
         self.values = sorted(unique, key=len, reverse=True)
         self._pattern = (
@@ -68,7 +73,7 @@ class Redactor:
         return bool(self.values)
 
     def extend(self, values: Iterable[str]) -> "Redactor":
-        return Redactor([*self.values, *values])
+        return Redactor([*self.values, *values], self.always)
 
     def redact(self, text: str, *, partial_start: bool = False, partial_end: bool = False) -> str:
         if not text or self._pattern is None:
@@ -96,4 +101,5 @@ class Redactor:
 
 def runner_redactor() -> Redactor:
     """Redactor for the runner's own credentials, read from its environment."""
-    return Redactor(secret_values(dict(os.environ)))
+    tokens = [os.environ[name].strip() for name in RUNNER_TOKEN_NAMES if os.environ.get(name, "").strip()]
+    return Redactor(secret_values(dict(os.environ)), always=tokens)

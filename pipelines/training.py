@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections import Counter
 from typing import Any
 
@@ -28,6 +29,8 @@ from .report import (
 
 RANDOM_STATE = 7
 MODEL_NAME = "churn-classifier"
+# The form of a model ID that the gateway gives.
+MODEL_ID = re.compile(r"mdl-[A-Za-z0-9-]{1,64}")
 # Training rows saved with the model as its input example. The features come
 # from make_classification, so they are synthetic and hold no personal data.
 INPUT_EXAMPLE_ROWS = 3
@@ -222,7 +225,9 @@ def register_with_control_plane(
         answer = response.json()
     except ValueError:
         answer = None
-    return str(answer.get("id") or "") if isinstance(answer, dict) else ""
+    # Only the form the gateway gives: anything else is not its answer and is not shown.
+    model_id = answer.get("id") if isinstance(answer, dict) else None
+    return model_id if isinstance(model_id, str) and MODEL_ID.fullmatch(model_id) else ""
 
 
 @flow(name="training-pipeline")
@@ -266,7 +271,7 @@ def training_pipeline(
         model_id = register_with_control_plane(project_id, artifact_uri, metrics, version)
         if run_id:
             if not model_id:
-                raise _unconfirmed("the answer had no model ID", artifact_uri)
+                raise _unconfirmed("the answer had no valid model ID", artifact_uri)
             step.result(
                 f"Registered {MODEL_NAME} version={version} model_id={model_id} artifact={artifact_uri}"
             )

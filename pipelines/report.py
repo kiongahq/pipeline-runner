@@ -5,14 +5,15 @@ Each flow reports its own step transitions to the control plane
 progress deterministically. A gateway outage never fails a run. A refused
 credential (401 or 403) does: no step starts after one, because nothing it did would
 reach Kionga. ``check_gateway_credential`` asks before the first step, and a refused
-``running`` report stops the run later. Reporting is reliable:
+``running`` report stops the run later. After a refused report of any kind, the next
+step starts only if the gateway answers its ``running`` report. Reporting is reliable:
 
 - Every report carries an ``Idempotency-Key`` (uuid5 of run, step, attempt and
   status), so a retried request names the same logical report, and an
   ``X-Kionga-Report-Seq`` header that increases strictly per run.
 - Transitions of one step are sent one at a time in the order they happened, so
   a late ``running`` can never overtake that step's ``succeeded``.
-- 5xx, 429, redirects and transport errors are retried with exponential backoff and
+- 5xx, 408, 425, 429, redirects and transport errors are retried with exponential backoff and
   jitter up to a deadline; other 4xx responses are not retried.
 - Diagnostics give a status code or an error type, never what the gateway or a proxy
   answered: that text can quote the request, credential included.
@@ -28,6 +29,7 @@ unknown JSON fields in the report body.
 from __future__ import annotations
 
 import json
+import math
 import os
 import random
 import threading
@@ -188,8 +190,36 @@ def credential_refused(response: httpx.Response) -> bool:
 
 def _answered(response: httpx.Response) -> bool:
     """The gateway read the request and said no. A redirect is not that: it comes from
-    something in front of it, such as a sign-in proxy, and nothing was stored."""
-    return 400 <= response.status_code < 500 and response.status_code != 429
+    something in front of it, such as a sign-in proxy, and nothing was stored. 408
+    (timeout), 425 (too early) and 429 (too many requests) ask for another try."""
+    return 400 <= response.status_code < 500 and response.status_code not in (408, 425, 429)
+
+
+class _Refusals:
+    """Runs whose last answered report was refused, so an outage that follows does not
+    look like a gateway that would accept the next one."""
+
+    def __init__(self, keep: int = 4096):
+        self._runs: OrderedDict[str, GatewayCredentialError] = OrderedDict()
+        self._keep, self._lock = keep, threading.Lock()
+
+    def add(self, run_id: str, refusal: GatewayCredentialError) -> None:
+        with self._lock:
+            self._runs[run_id] = refusal
+            self._runs.move_to_end(run_id)
+            while len(self._runs) > self._keep:
+                self._runs.popitem(last=False)
+
+    def get(self, run_id: str) -> GatewayCredentialError | None:
+        with self._lock:
+            return self._runs.get(run_id)
+
+    def clear(self, run_id: str) -> None:
+        with self._lock:
+            self._runs.pop(run_id, None)
+
+
+_refusals = _Refusals()
 
 
 def check_gateway_credential(run_id: str = "") -> bool:
@@ -234,9 +264,10 @@ def check_gateway_credential(run_id: str = "") -> bool:
 
 def _retry_after(response: httpx.Response) -> float | None:
     try:
-        return max(float(response.headers.get("Retry-After", "")), 0.0)
+        seconds = float(response.headers.get("Retry-After", ""))
     except ValueError:
         return None
+    return max(seconds, 0.0) if math.isfinite(seconds) else None
 
 
 def _deliver(gateway: str, report: dict[str, Any], deadline: float) -> str:
@@ -280,7 +311,8 @@ def report_step(run_id: str, step: str, status: str, message: str = "", **facts)
     workload_kind, workload_id, image_digest, at (ISO-8601 UTC).
 
     Raises GatewayCredentialError when the gateway refuses the credential of a
-    ``running`` report, so the step does not start; its failure is kept in the outbox.
+    ``running`` report, or does not answer it after it refused an earlier one of this
+    run, so the step does not start; its failure is kept in the outbox.
     A refused terminal report is kept there too, without an error: that step is over,
     and the next one stops at its own ``running`` report."""
     gateway = os.environ.get("KIONGA_URL")
@@ -299,7 +331,12 @@ def report_step(run_id: str, step: str, status: str, message: str = "", **facts)
         path = _outbox_write(report) if terminal else None
         try:
             outcome = _deliver(gateway, report, _terminal_deadline() if terminal else PROGRESS_DEADLINE_SECONDS)
+            if outcome != "pending":
+                _refusals.clear(run_id)
+            elif not terminal and (earlier := _refusals.get(run_id)):
+                raise GatewayCredentialError(str(earlier))
         except GatewayCredentialError as refusal:
+            _refusals.add(run_id, refusal)
             if terminal:
                 print(f"step report kept for later ({step} -> {status}): {refusal}")
                 return
@@ -468,5 +505,7 @@ def _post_logs(run_id: str, entries: list[dict]) -> None:
         print(f"log shipping failed ({len(entries)} lines): {type(error).__name__}")
         return
     # A refused credential stops the run at the next step report, not here.
+    if credential_refused(response):
+        _refusals.add(run_id, credential_error(response.status_code, "report runs"))
     if not response.is_success:
         print(f"log shipping failed ({len(entries)} lines): HTTP {response.status_code}")

@@ -261,6 +261,10 @@ def test_unanswered_registration_is_not_called_a_registration(install, trained, 
     pytest.param(httpx.Response(200, text="<html>hello</html>"), id="200-not-json"),
     pytest.param(httpx.Response(201, json=["mdl-1"]), id="201-not-an-object"),
     pytest.param(httpx.Response(201, json={}), id="201-without-id"),
+    *(pytest.param(httpx.Response(201, json={"id": value}), id=f"201-id-{name}") for name, value in {
+        "object": {"diagnostic": "proxy answer abcde"}, "list": ["mdl-1"], "true": True, "number": 7,
+        "blank": "  ", "other": "abcde", "long": "mdl-" + "1" * 100, "two-lines": "mdl-1\nabcde",
+    }.items()),
 ])
 def test_an_unclear_registration_answer_is_called_unconfirmed(install, trained, answer):
     gateway = install(sign_in=True, token=TOKEN)
@@ -271,6 +275,7 @@ def test_an_unclear_registration_answer_is_called_unconfirmed(install, trained, 
     assert (last["step"], last["status"]) == ("register-model", "failed")
     assert "Models page" in last["message"] and "models:/m-abc" in last["message"]
     assert "did not register" not in last["message"] and "not registered" not in last["message"]
+    assert "abcde" not in json.dumps(gateway.requests)
 
 
 def test_a_rejected_registration_is_called_a_rejection(install, trained):
@@ -417,6 +422,86 @@ def test_a_token_revoked_during_a_run_stops_the_next_step(install, trained, monk
         training.training_pipeline.fn("run-1", "prj-1")
     assert trained == ran and logged == []
     assert _saved() == saved
+
+
+@pytest.mark.parametrize("refused_log", [False, True], ids=["report", "log"])
+def test_an_outage_after_a_refusal_stops_the_next_step(install, trained, monkeypatch, refused_log):
+    gateway = install(sign_in=True, token=TOKEN)
+    refused = []
+
+    def script(path, body):
+        if refused:
+            return httpx.Response(503)
+        if (path.endswith("/logs") and body["entries"]) if refused_log else body.get("status") == "succeeded":
+            refused.append(True)
+            return gateway.refused()
+        return None
+
+    gateway.script = script
+    ticks = iter(range(0, 1_000_000, 500))
+    monkeypatch.setattr(report_module.time, "monotonic", lambda: next(ticks))
+    with pytest.raises(report_module.GatewayCredentialError, match="KIONGA_TOKEN"):
+        training.training_pipeline.fn("run-1", "prj-1")
+    assert trained == []
+    assert _saved() == [("validate-data", "succeeded"), ("train-model", "failed")]
+
+
+def test_a_run_goes_on_once_the_credential_is_accepted_again(install, trained, monkeypatch):
+    """A refusal is forgotten after an answered report, so a later outage is only an outage."""
+    gateway = install(sign_in=True, token=TOKEN)
+
+    def script(path, body):
+        transition = (body.get("step"), body.get("status"))
+        if transition == ("validate-data", "succeeded"):
+            return gateway.refused()
+        return httpx.Response(503) if transition == ("evaluate", "running") else None
+
+    gateway.script = script
+    ticks = iter(range(0, 1_000_000, 500))
+    monkeypatch.setattr(report_module.time, "monotonic", lambda: next(ticks))
+    assert training.training_pipeline.fn("run-1", "prj-1")["accuracy"] > 0.8
+
+
+def test_one_run_does_not_stop_for_the_refusal_of_another():
+    refusals = report_module._Refusals(keep=2)
+    for run in ("run-1", "run-2", "run-3"):
+        refusals.add(run, report_module.credential_error(401, "report runs"))
+    assert refusals.get("run-1") is None and refusals.get("run-3") and refusals.get("other") is None
+    refusals.clear("run-3")
+    assert refusals.get("run-3") is None and refusals.get("run-2")
+
+
+@pytest.mark.parametrize("status", [408, 425, 429])
+def test_a_report_the_gateway_did_not_take_is_kept(install, monkeypatch, status):
+    gateway = install(sign_in=True, token=TOKEN)
+    gateway.script = lambda path, body: httpx.Response(status)
+    _save_report("train-model", 1)
+    assert report_module.replay_outbox(deadline=0)["pending"] == 1
+    assert _saved() == [("train-model", "succeeded")]
+    gateway.script = lambda path, body: None
+    assert report_module.replay_outbox(deadline=0)["delivered"] == 1
+    assert _saved() == []
+
+
+@pytest.mark.parametrize("wait", ["NaN", "inf", "-inf", "1e999", "-5", "soon"])
+def test_an_unusable_retry_wait_does_not_end_the_run(install, monkeypatch, wait):
+    gateway = install(sign_in=True, token=TOKEN)
+    answers = [httpx.Response(503, headers={"Retry-After": wait})]
+    gateway.script = lambda path, body: answers.pop() if answers else None
+    waits = []
+    monkeypatch.setattr(report_module.time, "sleep", waits.append)
+    report_module.report_step("run-1", "validate-data", "succeeded")
+    assert _saved() == [] and len(waits) == 1 and 0 <= waits[0] <= 1
+
+
+def test_a_short_token_is_masked(install, monkeypatch):
+    gateway = install(sign_in=False, token="abcde")
+    monkeypatch.setenv("API_KEY", "local")
+    report_module.report_step("run-1", "train-model", "succeeded", "sent abcde to local")
+    report_module.report_training_output("run-1", "train-model", "sent abcde to local")
+    sent = json.dumps(gateway.requests)
+    assert "abcde" not in sent and sent.count("sent *** to local") == 2
+    assert report_module.runner_redactor().extend(["another-secret"]).redact("abcde another-secret") == "*** ***"
 
 
 def test_a_refused_failure_report_does_not_hide_the_failure(install, trained, monkeypatch):

@@ -17,5 +17,7 @@ def isolated_reporting(monkeypatch, tmp_path):
     monkeypatch.setenv(report_module.OUTBOX_VARIABLE, str(tmp_path / "report-outbox"))
     client = httpx.Client(transport=httpx.MockTransport(_no_network))
     monkeypatch.setattr(report_module, "_client", lambda: client)
+    # Tests share run IDs; a refusal in one must not reach the next.
+    monkeypatch.setattr(report_module, "_refusals", report_module._Refusals())
     yield
     client.close()
