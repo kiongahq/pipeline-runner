@@ -60,23 +60,54 @@ deployments named `kionga` and executes their runs. Optional limits:
 | `KIONGA_PIPELINE_LOG_LIMIT_BYTES` | `65536` | Output tail kept on each step (at most 1 MiB) |
 | `KIONGA_PIPELINE_LOG_STREAM_LIMIT_BYTES` | 5 MiB | Output streamed to the gateway per step (at most 100 MiB). Lines longer than 16 KiB are cut and marked `[line truncated]`; `\r` progress updates are separate lines |
 | `KIONGA_PIPELINE_REPORT_DEADLINE_SECONDS` | `120` | How long a terminal step report is retried while the gateway fails (at most 3600) |
-| `KIONGA_PIPELINE_REPORT_OUTBOX` | `~/.kionga/report-outbox` | Directory for terminal step reports not yet delivered, replayed at startup and every minute; empty disables it. Mount a volume here to keep reports across container re-creation |
+| `KIONGA_PIPELINE_REPORT_OUTBOX` | `~/.kionga/report-outbox` | Directory for terminal step reports not yet delivered. A run sends its own before each next report; those of ended runs are sent at startup and every minute. Empty disables it. Mount a volume here to keep reports across container re-creation; it must support file locks (`flock`) |
 | `KIONGA_PIPELINE_PASSTHROUGH_ENV` | none | Comma-separated runner variables forwarded to every step container, for example `AWS_ACCESS_KEY_ID,AWS_SECRET_ACCESS_KEY` |
+
+### Sign-in
+
+When the gateway requires sign-in, set `KIONGA_TOKEN` on the runner to the
+gateway's `KIONGA_INTERNAL_TOKEN`. A gateway without sign-in needs no token.
+
+The runner checks the credential with the gateway at startup and again before the
+first step of every run. If the gateway refuses it (HTTP 401 or 403), the runner
+does not start, or the run stops before its first step, with a message that names
+`KIONGA_TOKEN` and never shows its value. Such a run cannot tell Kionga that it
+failed, because its reports are refused too: read the runner's log or the run in
+Prefect.
+
+If the token is refused later, during a run, the step in progress finishes and no
+further step starts. The final step reports are kept in the outbox and sent once
+the token is accepted, so set the right token and restart the runner. A gateway that does not answer is not a refusal. The runner waits about 5
+seconds, starts anyway, and checks again before each run.
 
 ### Verify built-in training
 
 For a gateway-submitted `training-pipeline`, set `MLFLOW_TRACKING_URI` on the
 runner and give it access to the registry and artifact store, in addition to
 the Prefect and gateway settings above. A run with a run ID also needs a
-project ID. Missing settings fail validation. An offline call without a run
-ID can still compute metrics without registering a model.
+project ID. Missing settings fail validation. Without `MLFLOW_TRACKING_URI`
+nothing is trained, and `register-model` is reported as skipped with the reason:
+no model store is connected, so nothing was registered. An offline call without
+a run ID can still compute metrics without registering a model.
 
-Filter the gateway logs by the new run ID and source `runner`. Look for
-training rows and feature count, the fitted estimator under `train-model`,
-accuracy and AUC under `evaluate`, and the version and gateway model ID under
-`register-model`. Match that ID and project in the registry before deploying.
+Each step shows its result as the step's message, and in the gateway logs under
+the run ID and source `runner`:
+
+| Step | Result |
+| --- | --- |
+| `validate-data` | Rows, features, training and test split sizes, class balance |
+| `train-model` | Fitted estimator, training rows, features and the fixed random state |
+| `evaluate` | Accuracy and AUC on the test rows |
+| `register-model` | Model version, gateway model ID and artifact URI |
+
+The built-in flow uses no run parameters. If a run passes some, `validate-data`
+lists the names it ignored, without their values.
+
+Match the model ID and project in the registry before deploying.
 A missing artifact or registered version fails the managed run. The runner
-never substitutes a previous version. Log delivery is best effort, so
+never substitutes a previous version. If the answer to the registration is lost
+or replaced by a proxy error, the step fails and says that the registration is not
+confirmed: check the Models page before running again. Log delivery is best effort, so
 missing lines alone cannot establish whether training failed.
 
 ### Step credentials

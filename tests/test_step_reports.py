@@ -95,7 +95,8 @@ def test_seq_strictly_increases_across_concurrent_reports(gateway):
 def test_sequence_is_strict_when_the_clock_does_not_move():
     sequence = report_module._Sequence(clock=lambda: 5_000)
     assert [sequence.next("run") for _ in range(3)] == [5, 6, 7]
-    assert sequence.next("other") == 5
+    assert sequence.next("other", 2) == 5
+    assert sequence.next("other") == 7
 
 
 def test_transitions_of_one_step_reach_the_gateway_in_order(gateway, monkeypatch):

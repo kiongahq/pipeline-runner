@@ -26,7 +26,7 @@ from typing import Any, Callable, Protocol
 from prefect import flow, task
 
 from .redact import Redactor, runner_redactor, secret_values
-from .report import LogShipper, report_step
+from .report import LogShipper, check_gateway_credential, report_step
 
 DEFAULT_LOG_LIMIT_BYTES = 64 * 1024
 MAX_LOG_LIMIT_BYTES = 1024 * 1024
@@ -416,7 +416,7 @@ def _run_container_attempt(client: Any, kwargs: dict[str, Any], timeout: int, ru
             ),
             None,
             facts.get("workload_id", ""),
-        ) from error
+        ) from None  # Prefect logs causes, and this one is not masked
     finally:
         if follower is not None:
             follower.join(timeout=5)
@@ -426,7 +426,7 @@ def _run_container_attempt(client: Any, kwargs: dict[str, Any], timeout: int, ru
             try:
                 container.remove(force=True)
             except Exception as error:
-                print(f"container cleanup failed: {error}")
+                print(f"container cleanup failed: {redactor.redact(str(error))}")
 
 
 def _job_timeout(job: dict[str, Any]) -> int:
@@ -606,6 +606,8 @@ def pipeline_definition(
     definition = definition or {}
     parameters = parameters or {}
     jobs = [job for layer in definition_layers(definition) for job in layer]
+    if run_id:
+        check_gateway_credential(run_id)
     max_parallel = int(definition.get("max_parallelism") or 0) or _bounded_setting(
         "KIONGA_PIPELINE_MAX_PARALLEL", DEFAULT_MAX_PARALLEL, MAX_PARALLEL
     )

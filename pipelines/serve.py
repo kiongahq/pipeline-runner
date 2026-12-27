@@ -12,11 +12,18 @@ import threading
 from prefect import serve
 
 from .definition import pipeline_definition
-from .report import replay_outbox_forever
+from .report import GatewayCredentialError, check_gateway_credential, replay_outbox_forever
 from .training import training_pipeline
 
 
 def main() -> None:
+    # A refusal now is one message at startup instead of one failed run after another.
+    try:
+        answered = check_gateway_credential()
+    except GatewayCredentialError as error:
+        raise SystemExit(f"The pipeline runner did not start. {error}") from None
+    if not answered:
+        print("Starting without Kionga's answer. KIONGA_TOKEN is checked again before each run.")
     # Terminal step reports not yet delivered; in the background so a gateway
     # outage never delays serving new runs.
     threading.Thread(target=replay_outbox_forever, args=(threading.Event(),),
