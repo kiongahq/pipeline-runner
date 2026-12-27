@@ -40,6 +40,7 @@ import threading
 import time
 import traceback
 import uuid
+import weakref
 from collections import OrderedDict
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
@@ -114,42 +115,56 @@ class _Sequence:
 _sequence = _Sequence()
 
 
+class _Turn:
+    """The place of one report. Whoever sends it holds the only lasting reference."""
+
+    def __init__(self, seq: int):
+        self.seq = seq
+
+
 class _StepTurns:
     """The reports of one step take turns, in the order they were made. Other steps never wait.
 
     A report gets its sequence number as it joins, and stays until it is sent, saved or
     dropped. A lock would not keep the order: whoever gets it next may have come later.
-    The number after its own is for the failure of a step that may not start."""
+    The number after its own is for the failure of a step that may not start.
+
+    An interrupt can come between any two lines, also in the cleanup. So the turns are held
+    by weak references: one that is not taken out ends with the call that made it."""
 
     def __init__(self):
-        self._active: dict[tuple[str, str], list[int]] = {}
+        self._active: dict[tuple[str, str], weakref.WeakSet[_Turn]] = {}
         self._changed = threading.Condition()
 
     @contextmanager
     def take(self, run_id: str, step: str, until: float):
         """Wait until then for the earlier reports of the step. Yields the number of this one,
         and whether they are done."""
-        seq = 0
+        turn = None
         try:
             with self._changed:
-                seq = _sequence.next(run_id, 2)
-                self._active.setdefault((run_id, step), []).append(seq)
+                turn = _Turn(_sequence.next(run_id, 2))
+                self._active.setdefault((run_id, step), weakref.WeakSet()).add(turn)
                 first = self._changed.wait_for(
-                    lambda: self._active[run_id, step][0] == seq, max(0.0, until - time.monotonic())
+                    lambda: not self._earlier(run_id, step, turn.seq), max(0.0, until - time.monotonic())
                 )
-            yield seq, first
+            yield turn.seq, first
         finally:
-            # An interrupt can come at any moment above. A number that stays would stop the step.
             with self._changed:
-                left = [other for other in self._active.pop((run_id, step), []) if other != seq]
-                if left:
-                    self._active[run_id, step] = left
+                active = self._active.get((run_id, step), ())
+                if turn in active:
+                    active.remove(turn)
+                if not active:
+                    self._active.pop((run_id, step), None)
                 self._changed.notify_all()
+
+    def _earlier(self, run_id: str, step: str, seq: int) -> bool:
+        return any(turn.seq < seq for turn in self._active.get((run_id, step), ()))
 
     def waits(self, run_id: str, step: str, seq: int) -> bool:
         """An earlier report of the step is still on its way."""
         with self._changed:
-            return any(earlier < seq for earlier in self._active.get((run_id, step), ()))
+            return self._earlier(run_id, step, seq)
 
 
 _step_turns = _StepTurns()

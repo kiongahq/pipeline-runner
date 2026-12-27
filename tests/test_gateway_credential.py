@@ -828,26 +828,47 @@ def test_an_attempt_that_ends_during_a_scan_is_not_overtaken(install, sender, fo
     assert _attempts(gateway) == [1, 2] and _saved() == []
 
 
-@pytest.mark.parametrize("moment", ["it has its number", "it waits"])
-def test_an_interrupt_leaves_no_turn_behind(install, monkeypatch, moment):
+def test_an_interrupt_at_any_line_changes_no_other_turn(install, monkeypatch):
+    """Ctrl-C can come between any two lines. The turn of the interrupted report ends, and an
+    earlier and a later one of the same step keep theirs."""
     gateway = install(sign_in=True, token=TOKEN)
-
-    class Interrupted(threading.Condition):
-        def wait_for(self, predicate, timeout=None):
-            raise KeyboardInterrupt
-
-        def __exit__(self, *error):
-            super().__exit__(*error)
-            if moment == "it has its number" and _waiting():
-                raise KeyboardInterrupt
-
     turns = report_module._StepTurns()
     monkeypatch.setattr(report_module, "_step_turns", turns)
-    turns._changed = Interrupted()
-    with pytest.raises(KeyboardInterrupt):
-        report_module.report_step("run-1", "evaluate", "running", attempt=1)
-    turns._changed = threading.Condition()
-    assert not turns._active
+    code = report_module._StepTurns.take.__wrapped__.__code__
+    before = sys.gettrace()
+
+    def interrupted_at(line):
+        """Take a turn and stop at that line, counted as they run. The lines that ran."""
+        ran = []
+
+        def trace(frame, event, _):
+            if frame.f_code is not code:
+                return None
+            if event == "line":
+                ran.append(frame.f_lineno)
+                if len(ran) == line:
+                    raise KeyboardInterrupt
+            return trace
+
+        sys.settrace(trace)
+        try:
+            with turns.take("run-1", "evaluate", 0) as (seq, _):
+                with turns.take("run-1", "evaluate", 0) as (later, _):
+                    pass
+                assert later > seq
+        except KeyboardInterrupt:
+            pass
+        finally:
+            sys.settrace(before)
+        return len(ran)
+
+    lines = interrupted_at(0)
+    assert lines > 20, "the whole of two turns was followed"
+    for line in range(1, lines + 1):
+        with turns.take("run-1", "evaluate", 0) as (first, _):
+            interrupted_at(line)
+            assert [turn.seq for turn in turns._active["run-1", "evaluate"]] == [first], f"line {line}"
+        assert not any(turns._active.values()), f"line {line}"
     report_module.report_step("run-1", "evaluate", "running", attempt=2)
     assert _attempts(gateway) == [2]
 
