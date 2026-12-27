@@ -40,7 +40,6 @@ import threading
 import time
 import traceback
 import uuid
-import weakref
 from collections import OrderedDict
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
@@ -101,10 +100,11 @@ class _Sequence:
         self._last: OrderedDict[str, int] = OrderedDict()
         self._lock = threading.Lock()
 
-    def next(self, run_id: str) -> int:
+    def next(self, run_id: str, count: int = 1) -> int:
+        """The next number, and nobody else gets the ones up to count after it."""
         with self._lock:
             value = max(self._last.get(run_id, 0) + 1, self._clock() // 1000)
-            self._last[run_id] = value
+            self._last[run_id] = value + count - 1
             self._last.move_to_end(run_id)
             while len(self._last) > self._keep:
                 self._last.popitem(last=False)
@@ -112,18 +112,45 @@ class _Sequence:
 
 
 _sequence = _Sequence()
-# One lock for each step that reports now, so its transitions go one at a time and no
-# step waits for another one. A lock is gone once nobody uses it.
-_step_locks: weakref.WeakValueDictionary[tuple[str, str], threading.RLock] = weakref.WeakValueDictionary()
-_step_locks_guard = threading.Lock()
 
 
-def _step_lock(run_id: str, step: str) -> threading.RLock:
-    with _step_locks_guard:
-        lock = _step_locks.get((run_id, step))
-        if lock is None:
-            lock = _step_locks[run_id, step] = threading.RLock()
-        return lock
+class _StepTurns:
+    """The reports of one step take turns, in the order they were made. Other steps never wait.
+
+    A report gets its sequence number as it joins, and stays until it is sent, saved or
+    dropped. A lock would not keep the order: whoever gets it next may have come later.
+    The number after its own is for the failure of a step that may not start."""
+
+    def __init__(self):
+        self._active: dict[tuple[str, str], list[int]] = {}
+        self._changed = threading.Condition()
+
+    @contextmanager
+    def take(self, run_id: str, step: str, until: float):
+        """Wait until then for the earlier reports of the step. Yields the number of this one,
+        and whether they are done."""
+        with self._changed:
+            seq = _sequence.next(run_id, 2)
+            active = self._active.setdefault((run_id, step), [])
+            active.append(seq)
+        try:
+            with self._changed:
+                first = self._changed.wait_for(lambda: active[0] == seq, max(0.0, until - time.monotonic()))
+            yield seq, first
+        finally:
+            with self._changed:
+                active.remove(seq)
+                if not active:
+                    del self._active[run_id, step]
+                self._changed.notify_all()
+
+    def waits(self, run_id: str, step: str, seq: int) -> bool:
+        """An earlier report of the step is still on its way."""
+        with self._changed:
+            return any(earlier < seq for earlier in self._active.get((run_id, step), ()))
+
+
+_step_turns = _StepTurns()
 
 
 def report_key(run_id: str, step: str, attempt: Any, status: str) -> str:
@@ -531,21 +558,15 @@ def report_step(run_id: str, step: str, status: str, message: str = "", **facts)
         "payload": payload,
         "idempotency_key": report_key(run_id, step, facts.get("attempt"), status),
     }
-    lock = _step_lock(run_id, step)
-    mine = lock.acquire(timeout=max(0.0, end - time.monotonic()))
-    try:
-        report["seq"] = _sequence.next(run_id)
+    with _step_turns.take(run_id, step, end) as (report["seq"], first):
         with _sends(_saved_path(report) if terminal else None):
-            _send_report(gateway, report, terminal, end, not mine)
-    finally:
-        if mine:
-            lock.release()
+            _send_report(gateway, report, terminal, end, not first)
 
 
 def _send_report(gateway: str, report: dict[str, Any], terminal: bool, end: float, behind: bool) -> None:
     """Send one report of report_step before end. A terminal one is saved first, so it
     outlives this process while the earlier ones are sent. Behind an earlier report of its
-    own step, which another thread is still sending, it is only saved."""
+    own step, which another thread is still working on, it is only saved."""
     # One wait for a run that another process holds, however often the run is needed.
     until = time.monotonic() + RUN_LOCK_SECONDS
     run_id, payload = report["run_id"], report["payload"]
@@ -555,7 +576,7 @@ def _send_report(gateway: str, report: dict[str, Any], terminal: bool, end: floa
         if path is not None:
             outcome = _kept(report) if behind else _deliver_after(gateway, report, end, until)
         else:
-            older = "pending" if behind else _send_saved_of(gateway, run_id, end, until)
+            older = "pending" if behind else _send_saved_of(gateway, report, end, until)
             if older == "refused" and not terminal:
                 outcome = "pending"  # the refusal is known and stops the step below
             elif older and not terminal:
@@ -581,7 +602,7 @@ def _send_report(gateway: str, report: dict[str, Any], terminal: bool, end: floa
             "run_id": run_id,
             "payload": {**payload, "status": "failed", "message": f"Not started. {refusal}"},
             "idempotency_key": report_key(run_id, step, payload.get("attempt"), "failed"),
-            "seq": _sequence.next(run_id),
+            "seq": report["seq"] + 1,  # before any later attempt
         }, until)
         _leave_note(run_id)
         raise refusal
@@ -596,7 +617,7 @@ def _deliver_after(gateway: str, report: dict[str, Any], end: float, until: floa
     """Send a saved terminal report once no earlier one of its run waits."""
     delay = BACKOFF_BASE_SECONDS
     while (
-        older := _send_saved_of(gateway, report["run_id"], end, until)
+        older := _send_saved_of(gateway, report, end, until)
     ) == "pending" and time.monotonic() + delay < end:
         time.sleep(delay)
         delay = min(BACKOFF_CAP_SECONDS, 2 * delay)
@@ -608,10 +629,9 @@ def _deliver_after(gateway: str, report: dict[str, Any], end: float, until: floa
 
 
 def _send_saved(gateway: str, path: Path, report: dict[str, Any], deadline: float) -> str:
-    """Send one saved report. Returns what _deliver does, or "refused". While its step is
-    sending an earlier report, this one is "pending", so it cannot overtake that one."""
-    lock = _step_lock(report["run_id"], report["payload"]["step"])
-    if not lock.acquire(blocking=False):
+    """Send one saved report. Returns what _deliver does, or "refused". While its step still
+    works on an earlier report, this one is "pending", so it cannot overtake that one."""
+    if _step_turns.waits(report["run_id"], report["payload"]["step"], int(report["seq"])):
         return "pending"
     try:
         outcome = _deliver(gateway, report, deadline)
@@ -619,8 +639,6 @@ def _send_saved(gateway: str, path: Path, report: dict[str, Any], deadline: floa
         print(f"step reports kept for later: {refusal}")
         _refused(report["run_id"], refusal)
         return "refused"
-    finally:
-        lock.release()
     if outcome == "delivered":
         _refused(report["run_id"], None)
     if outcome != "pending":
@@ -643,13 +661,13 @@ def _read_saved(path: Path) -> dict[str, Any] | None:
         return None
 
 
-def _send_saved_of(gateway: str, run_id: str, end: float, until: float) -> str:
-    """Try each saved report of this run once, oldest first, before its next one. The
-    first that stays holds back the rest. Returns why it stays, "pending", "refused" or
+def _send_saved_of(gateway: str, report: dict[str, Any], end: float, until: float) -> str:
+    """Try each saved report of the same run that is older than this one, once, oldest
+    first. Later ones are not for it to send. The first that stays holds back the rest. Returns why it stays, "pending", "refused" or
     "unavailable" for a file that cannot be used now, or nothing when none is left.
     After end it starts no further one, and those left are "pending" too. It waits until
     then for a run that another process holds."""
-    directory = _outbox_dir()
+    run_id, directory = report["run_id"], _outbox_dir()
     if directory is None or not directory.is_dir():
         return ""
     if not _saved_lock.acquire(timeout=max(0.0, end - time.monotonic())):
@@ -657,14 +675,14 @@ def _send_saved_of(gateway: str, run_id: str, end: float, until: float) -> str:
     try:
         tried = False
         for path in sorted(directory.glob(f"*-{_run_name(run_id)}-*.json")):
-            if path in _sending:
+            if path in _sending or path.name >= f"{report['seq']:020d}":
                 continue
             if tried and time.monotonic() >= end:
                 return "pending"
             if not _hold_run(directory, run_id, until):
                 return "unavailable"
-            report, tried = _read_saved(path), True
-            if report and (outcome := _send_saved(gateway, path, report, 0)) in ("pending", "refused"):
+            saved, tried = _read_saved(path), True
+            if saved and (outcome := _send_saved(gateway, path, saved, 0)) in ("pending", "refused"):
                 return outcome
     except OSError as error:
         print(f"step report outbox unavailable ({directory}): {error.strerror or type(error).__name__}")

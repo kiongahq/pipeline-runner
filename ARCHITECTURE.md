@@ -65,8 +65,8 @@ the gateway recomputes run status and progress. Each report carries an
 `Idempotency-Key` header (uuid5 of run, step, attempt and status) and an
 `X-Kionga-Report-Seq` header that increases strictly per run (seeded from the wall
 clock in microseconds, so it also increases across restarts). Both are headers
-because the gateway rejects unknown JSON fields. Transitions of one step are sent
-one at a time, in order. 5xx, 429, redirects and transport errors are retried with
+because the gateway rejects unknown JSON fields. Transitions of one step take turns in
+the order they were made, also when the wait for an earlier one times out. 5xx, 429, redirects and transport errors are retried with
 exponential backoff and full jitter, up to 15 seconds for `running` and
 `KIONGA_PIPELINE_REPORT_DEADLINE_SECONDS` (default 120) for terminal reports;
 other 4xx answers are not retried. Terminal reports are written to the outbox
@@ -76,7 +76,7 @@ them. 401 and 403 are neither: the report stays until the credential is accepted
 do the later reports of that run. A file that cannot be read at the moment also stays.
 Only one that is no report is removed.
 Prefect runs each flow in a process of its own. While that process lives, only it sends
-the saved reports of its run: once each before the next report, oldest first. It
+the saved reports of its run: before a report it tries each older one once, oldest first. It
 therefore learns of every refusal itself. No report overtakes a saved one, because the
 end of a first attempt that arrives after the start of the second would fail the run. A
 terminal report is saved first and keeps trying the earlier ones until its own deadline,
@@ -84,7 +84,7 @@ then waits behind them. A `running` report is dropped, and the credential is che
 without it. The earlier reports count towards the deadline of the step that sends them, and
 so does every wait for another thread. A step passes its deadline by no more than the
 request under way, one last one, and one wait of 30 seconds for a run that another process
-holds. Steps report in parallel: each has a lock of its own. Only a step that is sending its
+holds. Steps report in parallel: one never waits for the turn of another. Only a step that is sending its
 own report at that moment is not waited for, and no other step sends that report as well,
 or a later one of the same step. A lock file per run (`flock`, released by the system when
 the process ends, even if it is killed) keeps other processes away. The
