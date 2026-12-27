@@ -54,6 +54,8 @@ CREDENTIAL_CHECK_SECONDS = 5.0
 # Stands in for a run ID at startup. The gateway checks the caller before it looks
 # the run up, so "run not found" is the answer to an accepted credential.
 CREDENTIAL_CHECK_RUN = "credential-check"
+# Longest result line of an in-process step, in the run log and in the step message.
+MAX_RESULT_CHARS = 512
 
 _client_lock = threading.Lock()
 _shared_client: httpx.Client | None = None
@@ -330,8 +332,13 @@ class StepResult:
         self.run_id, self.step, self.message = run_id, step, ""
 
     def result(self, message: str) -> None:
-        self.message = message
-        report_training_output(self.run_id, self.step, message)
+        self.message = _result_line(message)
+        report_training_output(self.run_id, self.step, self.message)
+
+
+def _result_line(message: str) -> str:
+    """Masked before it is cut, so no part of a secret is left at the end."""
+    return runner_redactor().redact(message)[:MAX_RESULT_CHARS]
 
 
 @contextmanager
@@ -355,7 +362,7 @@ def report_training_output(run_id: str, step: str, message: str) -> None:
         _post_logs(run_id, [{
             "ts": datetime.now(timezone.utc).isoformat(),
             "node": step, "attempt": 1, "workload_kind": "prefect-task",
-            "message": runner_redactor().redact(message)[:512],
+            "message": _result_line(message),
         }])
 
 

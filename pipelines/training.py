@@ -104,13 +104,24 @@ def describe_model(model: Any, data: dict[str, Any]) -> str:
     )
 
 
+def _shown_name(name: str) -> str:
+    """A parameter name on one line, masked, then cut. Escapes count towards the
+    length and are never cut in half; readable characters of any script stay as typed."""
+    shown = ""
+    for char in runner_redactor().redact(name):
+        piece = char if char.isprintable() and char not in '"\\' else json.dumps(char)[1:-1]
+        if len(shown) + len(piece) > SHOWN_PARAMETER_CHARS:
+            break
+        shown += piece
+    return f'"{shown}"'
+
+
 def ignored_parameters(parameters: dict[str, Any] | None) -> str:
     """Say which run parameters had no effect. Names only: a value may be private."""
     if not parameters:
         return ""
     names = sorted(str(name) for name in parameters)
-    # JSON quoting keeps a line break or control character in a name on one line.
-    shown = ", ".join(json.dumps(name[:SHOWN_PARAMETER_CHARS]) for name in names[:SHOWN_PARAMETERS])
+    shown = ", ".join(_shown_name(name) for name in names[:SHOWN_PARAMETERS])
     more = len(names) - SHOWN_PARAMETERS
     return (
         f" The built-in flow uses no parameters. Ignored: {shown}"

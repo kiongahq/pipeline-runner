@@ -161,6 +161,35 @@ def test_many_or_long_parameter_names_stay_bounded(managed):
     assert len(message) <= 512 and _logs(managed)[0]["message"] == message
 
 
+@pytest.mark.parametrize("name", [
+    "é" * 500, "\U0001f40d" * 500, "\x00" * 500, "\u2028" * 500, "\ud800" * 500, '"' * 500,
+], ids=["accented", "emoji", "control", "line-separator", "surrogate", "quotes"])
+def test_the_notice_stays_bounded_for_any_characters(managed, name):
+    training.training_pipeline.fn("run-1", "prj-1", {f"{index}{name}": 1 for index in range(300)})
+    message = _messages(managed)["validate-data"]
+    assert len(message) <= 512 and _logs(managed)[0]["message"] == message
+    assert message.endswith("and 295 more.") and message.isprintable()
+
+
+def test_a_readable_name_is_shown_as_typed(managed):
+    training.training_pipeline.fn("run-1", "prj-1", {"größe": 1})
+    assert _messages(managed)["validate-data"].endswith('Ignored: "größe".')
+
+
+def test_a_secret_used_as_a_parameter_name_is_masked_before_it_is_cut(managed, monkeypatch):
+    secret = "synthetic-" + "s" * 60
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", secret)
+    training.training_pipeline.fn("run-1", "prj-1", {secret: 1})
+    assert "synthetic-" not in str(managed)
+
+
+def test_a_long_result_is_the_same_in_the_log_and_the_step(managed):
+    with report.reported_step("run-1", "train-model") as step:
+        step.result("private-runner-value" + "x" * 2000)
+    message = _messages(managed)["train-model"]
+    assert message == _logs(managed)[0]["message"] == "***" + "x" * 509
+
+
 @pytest.mark.parametrize("parameters", [None, {}])
 def test_no_parameters_no_notice(managed, parameters):
     training.training_pipeline.fn("run-1", "prj-1", parameters)
