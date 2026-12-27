@@ -6,7 +6,7 @@ progress deterministically. A gateway outage never fails a run. A refused
 credential (401 or 403) does: no step starts after one, because nothing it did would
 reach Kionga. ``check_gateway_credential`` asks before the first step, and a refused
 ``running`` report stops the run later. After a refused report of any kind, the next
-step starts only if the gateway answers its ``running`` report. Reporting is reliable:
+step starts only if the gateway accepts its ``running`` report. Reporting is reliable:
 
 - Every report carries an ``Idempotency-Key`` (uuid5 of run, step, attempt and
   status), so a retried request names the same logical report, and an
@@ -196,8 +196,8 @@ def _answered(response: httpx.Response) -> bool:
 
 
 class _Refusals:
-    """Runs whose last answered report was refused, so an outage that follows does not
-    look like a gateway that would accept the next one."""
+    """Runs with a refused report and none accepted since, so an outage or an error of a
+    proxy that follows does not look like a gateway that would accept the next one."""
 
     def __init__(self, keep: int = 4096):
         self._runs: OrderedDict[str, GatewayCredentialError] = OrderedDict()
@@ -296,7 +296,7 @@ def _deliver(gateway: str, report: dict[str, Any], deadline: float) -> str:
                 return "rejected"
             reason, wait = f"HTTP {response.status_code}", _retry_after(response)
         failures += 1
-        backoff = min(BACKOFF_CAP_SECONDS, BACKOFF_BASE_SECONDS * (2 ** (failures - 1)))
+        backoff = min(BACKOFF_CAP_SECONDS, BACKOFF_BASE_SECONDS * 2 ** min(failures - 1, 16))
         # Full jitter spreads retries from concurrent nodes; not security relevant.
         delay = wait if wait is not None else random.uniform(0, backoff)  # nosec B311
         remaining = end - clock()
@@ -311,7 +311,7 @@ def report_step(run_id: str, step: str, status: str, message: str = "", **facts)
     workload_kind, workload_id, image_digest, at (ISO-8601 UTC).
 
     Raises GatewayCredentialError when the gateway refuses the credential of a
-    ``running`` report, or does not answer it after it refused an earlier one of this
+    ``running`` report, or does not accept it after it refused an earlier one of this
     run, so the step does not start; its failure is kept in the outbox.
     A refused terminal report is kept there too, without an error: that step is over,
     and the next one stops at its own ``running`` report."""
@@ -331,7 +331,7 @@ def report_step(run_id: str, step: str, status: str, message: str = "", **facts)
         path = _outbox_write(report) if terminal else None
         try:
             outcome = _deliver(gateway, report, _terminal_deadline() if terminal else PROGRESS_DEADLINE_SECONDS)
-            if outcome != "pending":
+            if outcome == "delivered":
                 _refusals.clear(run_id)
             elif not terminal and (earlier := _refusals.get(run_id)):
                 raise GatewayCredentialError(str(earlier))
@@ -372,6 +372,7 @@ def replay_outbox(deadline: float | None = None) -> dict[str, int]:
             outcome = _deliver(gateway, report, _terminal_deadline() if deadline is None else deadline)
         except GatewayCredentialError as refusal:
             print(f"step reports kept for later: {refusal}")
+            _refusals.add(report["run_id"], refusal)
             outcome = "pending"
         counts[outcome] += 1
         if outcome == "pending":

@@ -30,7 +30,7 @@ from .report import (
 RANDOM_STATE = 7
 MODEL_NAME = "churn-classifier"
 # The form of a model ID that the gateway gives.
-MODEL_ID = re.compile(r"mdl-[A-Za-z0-9-]{1,64}")
+MODEL_ID = re.compile(r"mdl-[0-9]{1,20}")
 # Training rows saved with the model as its input example. The features come
 # from make_classification, so they are synthetic and hold no personal data.
 INPUT_EXAMPLE_ROWS = 3

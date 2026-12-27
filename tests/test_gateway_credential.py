@@ -264,6 +264,7 @@ def test_unanswered_registration_is_not_called_a_registration(install, trained, 
     *(pytest.param(httpx.Response(201, json={"id": value}), id=f"201-id-{name}") for name, value in {
         "object": {"diagnostic": "proxy answer abcde"}, "list": ["mdl-1"], "true": True, "number": 7,
         "blank": "  ", "other": "abcde", "long": "mdl-" + "1" * 100, "two-lines": "mdl-1\nabcde",
+        "words": "mdl-proxy-error", "letters": "mdl-1a", "dashes": "mdl--", "other-digits": "mdl-\u0661",
     }.items()),
 ])
 def test_an_unclear_registration_answer_is_called_unconfirmed(install, trained, answer):
@@ -469,6 +470,41 @@ def test_one_run_does_not_stop_for_the_refusal_of_another():
     assert refusals.get("run-1") is None and refusals.get("run-3") and refusals.get("other") is None
     refusals.clear("run-3")
     assert refusals.get("run-3") is None and refusals.get("run-2")
+
+
+@pytest.mark.parametrize("answer", [400, 503])
+def test_a_refused_replay_stops_only_its_own_run(install, one_attempt, monkeypatch, answer):
+    """Each run is judged by its own reports, whoever sent them."""
+    gateway = install(sign_in=True, token=TOKEN)
+    _save_report("validate-data", 1)
+    gateway.script = lambda path, body: gateway.refused()
+    report_module.replay_outbox(deadline=0)
+
+    gateway.script = lambda path, body: httpx.Response(answer)
+    monkeypatch.setattr(report_module, "PROGRESS_DEADLINE_SECONDS", 0)
+    report_module.report_step("run-2", "train-model", "running")
+    with pytest.raises(report_module.GatewayCredentialError, match="KIONGA_TOKEN"):
+        report_module.report_step("run-1", "train-model", "running")
+    assert _saved() == [("validate-data", "succeeded"), ("train-model", "failed")]
+
+    # Accepted once, the run is an ordinary one again.
+    gateway.script = lambda path, body: None
+    report_module.report_step("run-1", "train-model", "running")
+    gateway.script = lambda path, body: httpx.Response(answer)
+    report_module.report_step("run-1", "evaluate", "running")
+
+
+def test_a_long_outage_with_immediate_retries_does_not_end_the_run(install, monkeypatch):
+    gateway = install(sign_in=True, token=TOKEN)
+    left = [1500]
+
+    def script(path, body):
+        left[0] -= 1
+        return httpx.Response(503, headers={"Retry-After": "0"}) if left[0] else None
+
+    gateway.script = script
+    report_module.report_step("run-1", "validate-data", "succeeded")
+    assert left == [0] and _saved() == []
 
 
 @pytest.mark.parametrize("status", [408, 425, 429])
