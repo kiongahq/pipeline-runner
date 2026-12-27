@@ -71,10 +71,17 @@ the Prefect and gateway settings above. A run with a run ID also needs a
 project ID. Missing settings fail validation. An offline call without a run
 ID can still compute metrics without registering a model.
 
-Filter the gateway logs by the new run ID and source `runner`. Look for
-training rows and feature count, the fitted estimator under `train-model`,
-accuracy and AUC under `evaluate`, and the version and gateway model ID under
-`register-model`. Match that ID and project in the registry before deploying.
+Each step shows its result as the step's message, and in the gateway logs under
+the run ID and source `runner`:
+
+| Step | Result |
+| --- | --- |
+| `validate-data` | Rows, features, training and test split sizes, class balance |
+| `train-model` | Fitted estimator, training rows, features and the fixed random state |
+| `evaluate` | Accuracy and AUC on the test rows |
+| `register-model` | Model version, gateway model ID and artifact URI |
+
+Match the model ID and project in the registry before deploying.
 A missing artifact or registered version fails the managed run. The runner
 never substitutes a previous version. Log delivery is best effort, so
 missing lines alone cannot establish whether training failed.

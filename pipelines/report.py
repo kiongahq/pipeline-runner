@@ -250,16 +250,30 @@ def replay_outbox_forever(stop: threading.Event, interval: float = OUTBOX_REPLAY
             return
 
 
+class StepResult:
+    """What one in-process step computed, for the run log and the step output."""
+
+    def __init__(self, run_id: str, step: str):
+        self.run_id, self.step, self.message = run_id, step, ""
+
+    def result(self, message: str) -> None:
+        self.message = message
+        report_training_output(self.run_id, self.step, message)
+
+
 @contextmanager
 def reported_step(run_id: str, step: str):
-    """running -> succeeded/failed bracket around one pipeline step."""
+    """running -> succeeded/failed bracket around one pipeline step. The step
+    calls result() on the yielded object to show what it computed; the message
+    goes to the run log at once and to the step output when the step succeeds."""
     report_step(run_id, step, "running")
+    output = StepResult(run_id, step)
     try:
-        yield
+        yield output
     except Exception as error:
         report_step(run_id, step, "failed", str(error))
         raise
-    report_step(run_id, step, "succeeded")
+    report_step(run_id, step, "succeeded", output.message)
 
 
 def report_training_output(run_id: str, step: str, message: str) -> None:

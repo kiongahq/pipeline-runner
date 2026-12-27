@@ -10,11 +10,12 @@ is registered against the submitting project.
 from __future__ import annotations
 
 import os
+from collections import Counter
 from typing import Any
 
 from prefect import flow, task
 
-from .report import report_training_output, reported_step
+from .report import reported_step
 
 RANDOM_STATE = 7
 MODEL_NAME = "churn-classifier"
@@ -63,6 +64,29 @@ def evaluate(model: Any, data: dict[str, Any]) -> dict[str, float]:
         "accuracy": round(float(accuracy_score(data["test_y"], predictions)), 4),
         "auc": round(float(roc_auc_score(data["test_y"], scores)), 4),
     }
+
+
+def describe_data(data: dict[str, Any]) -> str:
+    """Rows, features, split sizes and class balance, counted from the data."""
+    train_rows, features = data["train_x"].shape
+    test_rows = data["test_x"].shape[0]
+    labels = Counter([*data["train_y"].tolist(), *data["test_y"].tolist()])
+    total = sum(labels.values())
+    balance = ", ".join(
+        f"{label}={count} ({count / total:.1%})" for label, count in sorted(labels.items())
+    )
+    return (
+        f"{train_rows + test_rows} rows, {features} features. "
+        f"Split: {train_rows} training rows, {test_rows} test rows. Class balance: {balance}."
+    )
+
+
+def describe_model(model: Any, data: dict[str, Any]) -> str:
+    """The fitted estimator as it reports itself, not as this file configures it."""
+    return (
+        f"Fitted {type(model).__name__} on {data['train_x'].shape[0]} rows and "
+        f"{model.n_features_in_} features, random_state={model.get_params()['random_state']}"
+    )
 
 
 def log_to_mlflow(
@@ -137,7 +161,7 @@ def training_pipeline(
     # parameter envelope as definition-backed runs, so accept user parameters even
     # though the deterministic example flow does not consume them yet.
     _ = parameters
-    with reported_step(run_id, "validate-data"):
+    with reported_step(run_id, "validate-data") as step:
         if run_id:
             for key in ("KIONGA_URL", "MLFLOW_TRACKING_URI"):
                 if not os.environ.get(key, "").strip():
@@ -145,17 +169,16 @@ def training_pipeline(
             if not project_id:
                 raise ValueError("A managed training run requires project_id")
         data = validate_data()
-        rows, features = data["train_x"].shape
-        report_training_output(run_id, "validate-data", f"Training rows={rows} features={features}")
-    with reported_step(run_id, "train-model"):
+        step.result(describe_data(data))
+    with reported_step(run_id, "train-model") as step:
         model = train_model(data)
-        report_training_output(run_id, "train-model", f"Fitted LogisticRegression rows={rows}")
-    with reported_step(run_id, "evaluate"):
+        step.result(describe_model(model, data))
+    with reported_step(run_id, "evaluate") as step:
         metrics = evaluate(model, data)
-        report_training_output(
-            run_id, "evaluate", f"accuracy={metrics['accuracy']} auc={metrics['auc']}"
+        step.result(
+            f"accuracy={metrics['accuracy']} auc={metrics['auc']} on {data['test_x'].shape[0]} test rows"
         )
-    with reported_step(run_id, "register-model"):
+    with reported_step(run_id, "register-model") as step:
         artifact_uri, version = log_to_mlflow(model, metrics, data)
         if run_id and (not artifact_uri or not version):
             raise ValueError("MLflow did not return a model URI and registered version")
@@ -163,7 +186,7 @@ def training_pipeline(
         if run_id:
             if not model_id:
                 raise ValueError("The gateway did not return a registered model ID")
-            report_training_output(
-                run_id, "register-model", f"Registered {MODEL_NAME} version={version} model_id={model_id}"
+            step.result(
+                f"Registered {MODEL_NAME} version={version} model_id={model_id} artifact={artifact_uri}"
             )
     return metrics

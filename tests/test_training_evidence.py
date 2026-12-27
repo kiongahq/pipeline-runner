@@ -27,9 +27,23 @@ def managed(monkeypatch):
     return events
 
 
+def _logs(managed):
+    """Result lines sent to the run log, one per step (the credential check sends none)."""
+    return [entry for url, data in managed if url == "pipelines/runs/run-1/logs" for entry in data["entries"]]
+
+
+def _messages(managed, status="succeeded"):
+    """The message the gateway stores on each step, by step name."""
+    return {
+        data["step"]: data["message"]
+        for url, data in managed
+        if url == "pipelines/runs/run-1/steps" and data["status"] == status
+    }
+
+
 def test_training_evidence(managed):
     metrics = training.training_pipeline.fn("run-1", "prj-1", {"opaque": "do-not-print"})
-    logs = [data["entries"][0] for url, data in managed if url == "pipelines/runs/run-1/logs"]
+    logs = _logs(managed)
     assert [entry["node"] for entry in logs] == [
         "validate-data", "train-model", "evaluate", "register-model"
     ]
@@ -37,7 +51,9 @@ def test_training_evidence(managed):
     assert "LogisticRegression" in logs[1]["message"]
     assert f"accuracy={metrics['accuracy']}" in logs[2]["message"]
     assert f"auc={metrics['auc']}" in logs[2]["message"]
-    assert logs[3]["message"] == "Registered churn-classifier version=7 model_id=mdl-1"
+    assert logs[3]["message"] == (
+        "Registered churn-classifier version=7 model_id=mdl-1 artifact=models:/m-abc"
+    )
     assert "do-not-print" not in str(managed) and "private-runner-value" not in str(managed)
     assert managed[-1][1]["status"] == "succeeded"
     assert [obj["artifact_uri"] for path, obj in managed if path == "models"] == ["models:/m-abc"]
@@ -85,3 +101,45 @@ def test_result_log_is_bounded_and_redacted(managed):
     message = managed[0][1]["entries"][0]["message"]
     assert message.startswith("***")
     assert len(message) == 512
+
+
+def test_each_step_reports_its_computed_result(managed):
+    metrics = training.training_pipeline.fn("run-1", "prj-1")
+    messages = _messages(managed)
+    # The run log and the step output carry the same line.
+    assert messages == {entry["node"]: entry["message"] for entry in _logs(managed)}
+
+    data = training.validate_data()
+    zeros = int((data["train_y"] == 0).sum() + (data["test_y"] == 0).sum())
+    ones = 1000 - zeros
+    assert messages["validate-data"] == (
+        "1000 rows, 12 features. Split: 750 training rows, 250 test rows. "
+        f"Class balance: 0={zeros} ({zeros / 10:.1f}%), 1={ones} ({ones / 10:.1f}%)."
+    )
+    assert messages["train-model"] == (
+        "Fitted LogisticRegression on 750 rows and 12 features, random_state=7"
+    )
+    assert messages["evaluate"] == (
+        f"accuracy={metrics['accuracy']} auc={metrics['auc']} on 250 test rows"
+    )
+    assert messages["register-model"].endswith("artifact=models:/m-abc")
+
+
+def test_reported_numbers_come_from_the_data(managed, monkeypatch):
+    """Different data gives different numbers: nothing in the message is fixed text."""
+    import numpy as np
+
+    rng = np.random.default_rng(0)
+    labels = np.array([0, 1, 1, 1] * 10)
+    features = rng.normal(size=(40, 3)) + labels[:, None]
+    monkeypatch.setattr(training, "validate_data", lambda: {
+        "train_x": features[:32], "test_x": features[32:], "train_y": labels[:32], "test_y": labels[32:],
+    })
+    training.training_pipeline.fn("run-1", "prj-1")
+    messages = _messages(managed)
+    assert messages["validate-data"] == (
+        "40 rows, 3 features. Split: 32 training rows, 8 test rows. "
+        "Class balance: 0=10 (25.0%), 1=30 (75.0%)."
+    )
+    assert "32 rows and 3 features" in messages["train-model"]
+    assert messages["evaluate"].endswith("on 8 test rows")
