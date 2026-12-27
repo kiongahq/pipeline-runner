@@ -753,6 +753,18 @@ def _attempt(number: int, status: str = "succeeded") -> threading.Thread:
     return thread
 
 
+def _until(happened) -> None:
+    end = time.monotonic() + 10
+    while not happened():
+        assert time.monotonic() < end
+        threading.Event().wait(0.005)
+
+
+def _waiting() -> int:
+    """How many reports of evaluate have a number and are not done."""
+    return len(report_module._step_turns._active.get(("run-1", "evaluate"), ()))
+
+
 def _attempts(gateway) -> list[int]:
     return [body["attempt"] for path, body in gateway.requests if body.get("step") == "evaluate"]
 
@@ -779,6 +791,67 @@ def test_a_step_does_not_send_its_later_reports_first(install, monkeypatch):
     assert _attempts(gateway) == [1, 2, 3] and _saved() == []
 
 
+@pytest.mark.parametrize("found", ["saved and on its way", "not saved yet"])
+@pytest.mark.parametrize("sender", ["a later step", "the replay"])
+def test_an_attempt_that_ends_during_a_scan_is_not_overtaken(install, sender, found):
+    """The scan has passed the first attempt when that one gives up and leaves its report behind."""
+    gateway = install(sign_in=True, token=TOKEN)
+
+    def save(step, seq, attempt):
+        return report_module._outbox_write({
+            "run_id": "run-1", "payload": {"step": step, "status": "succeeded", "message": "", "attempt": attempt},
+            "idempotency_key": report_module.report_key("run-1", step, attempt, "succeeded"), "seq": seq,
+        }, 0)
+
+    turn = report_module._step_turns.take("run-1", "evaluate", 0)
+    seq, _ = turn.__enter__()
+    first = save("evaluate", seq, 1)
+    report_module._sending.add(first)
+    save("train-model", report_module._sequence.next("run-1"), 1)
+    save("evaluate", report_module._sequence.next("run-1"), 2)
+    if found == "not saved yet":
+        first.unlink()
+
+    def give_up(path, body):
+        if body.get("step") == "train-model" and _waiting():
+            save("evaluate", seq, 1)
+            report_module._sending.discard(first)
+            turn.__exit__(None, None, None)
+
+    gateway.script = give_up
+    if sender == "the replay":
+        assert report_module.replay_outbox()["pending"] == 1
+        assert _attempts(gateway) == []
+        report_module.replay_outbox()
+    else:
+        report_module.report_step("run-1", "register-model", "succeeded")
+    assert _attempts(gateway) == [1, 2] and _saved() == []
+
+
+@pytest.mark.parametrize("moment", ["it has its number", "it waits"])
+def test_an_interrupt_leaves_no_turn_behind(install, monkeypatch, moment):
+    gateway = install(sign_in=True, token=TOKEN)
+
+    class Interrupted(threading.Condition):
+        def wait_for(self, predicate, timeout=None):
+            raise KeyboardInterrupt
+
+        def __exit__(self, *error):
+            super().__exit__(*error)
+            if moment == "it has its number" and _waiting():
+                raise KeyboardInterrupt
+
+    turns = report_module._StepTurns()
+    monkeypatch.setattr(report_module, "_step_turns", turns)
+    turns._changed = Interrupted()
+    with pytest.raises(KeyboardInterrupt):
+        report_module.report_step("run-1", "evaluate", "running", attempt=1)
+    turns._changed = threading.Condition()
+    assert not turns._active
+    report_module.report_step("run-1", "evaluate", "running", attempt=2)
+    assert _attempts(gateway) == [2]
+
+
 def test_a_report_that_gave_up_waiting_is_not_overtaken_while_it_is_saved(install, monkeypatch):
     """The first attempt ends and a third one starts before the second has put its report away."""
     gateway = install(sign_in=True, token=TOKEN)
@@ -800,7 +873,7 @@ def test_a_report_that_gave_up_waiting_is_not_overtaken_while_it_is_saved(instal
         go_on.set()
         first.join(10)
         later.append(_attempt(3))
-        later[0].join(0.3)  # time enough to overtake
+        _until(lambda: _waiting() == 2 or 3 in _attempts(gateway))  # it waits, or has overtaken
         return kept(report)
 
     monkeypatch.setattr(report_module, "_kept", keep)
@@ -824,8 +897,7 @@ def test_the_failure_of_a_refused_start_comes_before_the_next_attempt(install, m
     first = _attempt(1, "running")
     assert sending.wait(10)
     second = _attempt(2)
-    second.join(0.2)
-    assert second.is_alive(), "it waits for its turn"
+    _until(lambda: _waiting() == 2)
     go_on.set()
     first.join(10)
     second.join(10)

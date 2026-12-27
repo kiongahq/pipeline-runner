@@ -129,19 +129,21 @@ class _StepTurns:
     def take(self, run_id: str, step: str, until: float):
         """Wait until then for the earlier reports of the step. Yields the number of this one,
         and whether they are done."""
-        with self._changed:
-            seq = _sequence.next(run_id, 2)
-            active = self._active.setdefault((run_id, step), [])
-            active.append(seq)
+        seq = 0
         try:
             with self._changed:
-                first = self._changed.wait_for(lambda: active[0] == seq, max(0.0, until - time.monotonic()))
+                seq = _sequence.next(run_id, 2)
+                self._active.setdefault((run_id, step), []).append(seq)
+                first = self._changed.wait_for(
+                    lambda: self._active[run_id, step][0] == seq, max(0.0, until - time.monotonic())
+                )
             yield seq, first
         finally:
+            # An interrupt can come at any moment above. A number that stays would stop the step.
             with self._changed:
-                active.remove(seq)
-                if not active:
-                    del self._active[run_id, step]
+                left = [other for other in self._active.pop((run_id, step), []) if other != seq]
+                if left:
+                    self._active[run_id, step] = left
                 self._changed.notify_all()
 
     def waits(self, run_id: str, step: str, seq: int) -> bool:
@@ -628,10 +630,21 @@ def _deliver_after(gateway: str, report: dict[str, Any], end: float, until: floa
     return _kept(report)
 
 
+def _behind(path: Path, report: dict[str, Any]) -> bool:
+    """An earlier report of the same step is on its way, or saved. In this order: a report is
+    saved before it leaves its turn, so it cannot be missed in between. A list of files from
+    before does not tell, because the earlier one may have been saved, or given up, since."""
+    run_id, step = report["run_id"], report["payload"]["step"]
+    if _step_turns.waits(run_id, step, int(report["seq"])):
+        return True
+    older = (other for other in path.parent.glob(f"*-{_run_name(run_id)}-*.json") if other.name < path.name)
+    return any(saved["payload"]["step"] == step for other in older if (saved := _read_saved(other)))
+
+
 def _send_saved(gateway: str, path: Path, report: dict[str, Any], deadline: float) -> str:
-    """Send one saved report. Returns what _deliver does, or "refused". While its step still
-    works on an earlier report, this one is "pending", so it cannot overtake that one."""
-    if _step_turns.waits(report["run_id"], report["payload"]["step"], int(report["seq"])):
+    """Send one saved report. Returns what _deliver does, or "refused". Behind an earlier
+    report of its step it is "pending". Call it with the run and _saved_lock held."""
+    if _behind(path, report):
         return "pending"
     try:
         outcome = _deliver(gateway, report, deadline)
