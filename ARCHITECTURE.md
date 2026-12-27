@@ -94,6 +94,13 @@ start, and saves the step's failure in the outbox. A refused terminal report is 
 without an error, because that step is over and the next one stops at its own
 `running` report.
 
+A refused run is also marked by a `.refused` file in the outbox (mode 0600, the message
+only). Prefect runs a flow in a process of its own while `serve.py` replays reports, so
+the file is how a refused replay reaches the flow: until a report of that run is
+accepted, no step starts on a `running` report that got no answer. A marker whose run
+never reports again is removed after 30 days. With the outbox disabled nothing is
+replayed, and the flow's own memory is enough.
+
 ### `pipelines/redact.py`
 
 `Redactor` masks known secret values with `***`. Each step attempt builds one from

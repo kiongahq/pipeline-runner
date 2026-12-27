@@ -37,7 +37,7 @@ import time
 import traceback
 import uuid
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -57,6 +57,9 @@ BACKOFF_BASE_SECONDS = 0.5
 BACKOFF_CAP_SECONDS = 15.0
 REQUEST_TIMEOUT_SECONDS = 5.0
 OUTBOX_REPLAY_INTERVAL_SECONDS = 60.0
+# A refusal is normally removed with the next accepted report of its run. One whose run
+# never reports again is removed after this time.
+REFUSAL_KEPT_SECONDS = 30 * 24 * 3600.0
 CREDENTIAL_CHECK_SECONDS = 5.0
 # Stands in for a run ID at startup. The gateway checks the caller before it looks
 # the run up, so "run not found" is the answer to an accepted credential.
@@ -131,16 +134,22 @@ def _outbox_dir() -> Path | None:
 
 
 def _outbox_write(report: dict[str, Any]) -> Path | None:
+    return _outbox_save(f"{report['seq']:020d}-{report['idempotency_key']}.json", json.dumps(report))
+
+
+def _outbox_save(name: str, text: str) -> Path | None:
+    """Write one private file in the outbox, whole or not at all."""
     directory = _outbox_dir()
     if directory is None:
         return None
     try:
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        path = directory / f"{report['seq']:020d}-{report['idempotency_key']}.json"
-        temporary = path.with_suffix(".tmp")
+        path = directory / name
+        # Two processes may save the same name at once.
+        temporary = directory / f"{path.stem}.{os.getpid()}-{threading.get_ident()}.tmp"
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(descriptor, "w") as handle:
-            json.dump(report, handle)
+            handle.write(text)
         os.replace(temporary, path)
         return path
     except OSError as error:
@@ -197,26 +206,52 @@ def _answered(response: httpx.Response) -> bool:
 
 class _Refusals:
     """Runs with a refused report and none accepted since, so an outage or an error of a
-    proxy that follows does not look like a gateway that would accept the next one."""
+    proxy that follows does not look like a gateway that would accept the next one.
+
+    Prefect runs each flow in a process of its own, and saved reports are sent again by
+    the serving process, so a refusal is a file in the outbox that both can see. Without
+    an outbox nothing is sent again, and the memory of the flow's process is enough."""
 
     def __init__(self, keep: int = 4096):
-        self._runs: OrderedDict[str, GatewayCredentialError] = OrderedDict()
+        self._runs: OrderedDict[str, str] = OrderedDict()
         self._keep, self._lock = keep, threading.Lock()
 
+    @staticmethod
+    def _name(run_id: str) -> str:
+        return f"{uuid.uuid5(REPORT_NAMESPACE, run_id)}.refused"
+
     def add(self, run_id: str, refusal: GatewayCredentialError) -> None:
+        if _outbox_save(self._name(run_id), str(refusal)):
+            return
         with self._lock:
-            self._runs[run_id] = refusal
+            self._runs[run_id] = str(refusal)
             self._runs.move_to_end(run_id)
             while len(self._runs) > self._keep:
                 self._runs.popitem(last=False)
 
     def get(self, run_id: str) -> GatewayCredentialError | None:
         with self._lock:
-            return self._runs.get(run_id)
+            text = self._runs.get(run_id)
+        if text is None and (directory := _outbox_dir()):
+            try:
+                text = (directory / self._name(run_id)).read_text()
+            except (OSError, ValueError):
+                return None
+        return None if text is None else GatewayCredentialError(text)
 
     def clear(self, run_id: str) -> None:
         with self._lock:
             self._runs.pop(run_id, None)
+        if directory := _outbox_dir():
+            with suppress(OSError):
+                (directory / self._name(run_id)).unlink()
+
+    @staticmethod
+    def prune(directory: Path) -> None:
+        for path in directory.glob("*.refused"):
+            with suppress(OSError):
+                if time.time() - path.stat().st_mtime > REFUSAL_KEPT_SECONDS:
+                    path.unlink()
 
 
 _refusals = _Refusals()
@@ -334,7 +369,7 @@ def report_step(run_id: str, step: str, status: str, message: str = "", **facts)
             if outcome == "delivered":
                 _refusals.clear(run_id)
             elif not terminal and (earlier := _refusals.get(run_id)):
-                raise GatewayCredentialError(str(earlier))
+                raise earlier
         except GatewayCredentialError as refusal:
             _refusals.add(run_id, refusal)
             if terminal:
@@ -360,6 +395,7 @@ def replay_outbox(deadline: float | None = None) -> dict[str, int]:
     directory, gateway = _outbox_dir(), os.environ.get("KIONGA_URL")
     if directory is None or not gateway or not directory.is_dir():
         return counts
+    _refusals.prune(directory)
     for path in sorted(directory.glob("*.json")):
         try:
             report = json.loads(path.read_text())
@@ -374,6 +410,8 @@ def replay_outbox(deadline: float | None = None) -> dict[str, int]:
             print(f"step reports kept for later: {refusal}")
             _refusals.add(report["run_id"], refusal)
             outcome = "pending"
+        if outcome == "delivered":
+            _refusals.clear(report["run_id"])
         counts[outcome] += 1
         if outcome == "pending":
             break

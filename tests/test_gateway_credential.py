@@ -8,9 +8,14 @@ Authorization header, as a diagnostic proxy might, so any test that prints one f
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
+import sys
 import threading
+import time
 import traceback
+from pathlib import Path
 
 import httpx
 import pytest
@@ -54,7 +59,7 @@ class FakeGateway:
         if path == "/api/v1/models":
             if self.models_answer is not None:
                 return self.models_answer
-            return httpx.Response(201, json={"id": "mdl-1"})
+            return httpx.Response(201, json={"id": "mdl-1798367634010493000"})
         run = re.fullmatch(r"/api/v1/pipelines/runs/([^/]+)/(steps|logs)", path)
         if not run or run[1] not in self.known_runs:
             return httpx.Response(404, json={"error": "not_found"})
@@ -463,7 +468,64 @@ def test_a_run_goes_on_once_the_credential_is_accepted_again(install, trained, m
     assert training.training_pipeline.fn("run-1", "prj-1")["accuracy"] > 0.8
 
 
-def test_one_run_does_not_stop_for_the_refusal_of_another():
+def _in_another_process(status: int) -> None:
+    """Send the saved reports again from a second process, as the serving process does
+    while Prefect runs the flow in one of its own."""
+    script = f"""
+import httpx
+from pipelines import report
+client = httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response({status})))
+report._client = lambda: client
+report.replay_outbox(deadline=0)
+"""
+    subprocess.run([sys.executable, "-c", script], check=True, timeout=60, cwd=Path(__file__).parents[1])
+
+
+@pytest.mark.parametrize("replays,ran", [([401], []), ([401, 200], ["train"]), ([503], ["train"])],
+                         ids=["refused", "accepted-again", "outage"])
+def test_training_does_not_start_after_another_process_was_refused(install, trained, monkeypatch, replays, ran):
+    gateway = install(sign_in=True, token=TOKEN)
+    down = []
+
+    def script(path, body):
+        transition = (body.get("step"), body.get("status"))
+        if transition == ("validate-data", "succeeded"):
+            down.append(True)
+        elif transition == ("train-model", "running"):
+            for status in replays:
+                _in_another_process(status)
+        return httpx.Response(503) if down and path.endswith("/steps") else None
+
+    gateway.script = script
+    ticks = iter(range(0, 1_000_000, 500))
+    monkeypatch.setattr(report_module.time, "monotonic", lambda: next(ticks))
+    if ran:
+        training.training_pipeline.fn("run-1", "prj-1")
+    else:
+        with pytest.raises(report_module.GatewayCredentialError, match="KIONGA_TOKEN"):
+            training.training_pipeline.fn("run-1", "prj-1")
+    assert trained == ran
+
+
+def test_a_refusal_on_disk_is_private_bounded_and_not_a_report(install, monkeypatch, tmp_path):
+    gateway = install(sign_in=True, token=TOKEN)
+    gateway.script = lambda path, body: gateway.refused()
+    report_module.report_step("../run/1", "validate-data", "succeeded")
+    outbox = tmp_path / "report-outbox"
+    [marker] = outbox.glob("*.refused")
+    assert marker.stat().st_mode & 0o777 == 0o600 and TOKEN not in marker.read_text()
+    assert _saved() == [("validate-data", "succeeded")]
+    report_module.replay_outbox(deadline=0)
+    assert marker.exists()
+    old = time.time() - report_module.REFUSAL_KEPT_SECONDS - 60
+    os.utime(marker, (old, old))
+    gateway.script = lambda path, body: httpx.Response(503)
+    report_module.replay_outbox(deadline=0)
+    assert not marker.exists()
+
+
+def test_one_run_does_not_stop_for_the_refusal_of_another(monkeypatch):
+    monkeypatch.setenv(report_module.OUTBOX_VARIABLE, "")  # memory only, so it needs a limit
     refusals = report_module._Refusals(keep=2)
     for run in ("run-1", "run-2", "run-3"):
         refusals.add(run, report_module.credential_error(401, "report runs"))
